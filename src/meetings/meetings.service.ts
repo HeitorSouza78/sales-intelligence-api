@@ -13,10 +13,12 @@ import {
   InternalServerErrorException,
   Logger,
   NotFoundException,
+  Optional,
   UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { ActionItemType, MeetingStatus, Prisma } from '@prisma/client';
+import { WebhooksService } from '../integrations/webhooks.service.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { AwsWebhookDto } from './dto/aws-webhook.dto.js';
 import {
@@ -73,6 +75,7 @@ export class MeetingsService {
     private readonly prisma: PrismaService,
     private readonly meetingsGateway: MeetingsGateway,
     config: ConfigService,
+    @Optional() private readonly webhooksService?: WebhooksService,
   ) {
     this.bucket = config.getOrThrow<string>('S3_BUCKET_NAME');
     const accessKeyId = config.get<string>('AWS_ACCESS_KEY_ID');
@@ -328,12 +331,13 @@ export class MeetingsService {
     const targetStatus = dto.status ?? MeetingStatus.COMPLETED;
 
     try {
-      const { ownerUserId, alreadyUpToDate } = await this.prisma.$transaction(
-        async (tx) => {
+      const { ownerUserId, meetingTitle, alreadyUpToDate } =
+        await this.prisma.$transaction(async (tx) => {
           const existing = await tx.meeting.findUnique({
             where: { id: dto.meetingId },
             select: {
               id: true,
+              title: true,
               userId: true,
               status: true,
               audioUrl: true,
@@ -385,7 +389,11 @@ export class MeetingsService {
             sameActionItems;
 
           if (isDuplicateDelivery) {
-            return { ownerUserId: existing.userId, alreadyUpToDate: true };
+            return {
+              ownerUserId: existing.userId,
+              meetingTitle: existing.title,
+              alreadyUpToDate: true,
+            };
           }
 
           await tx.meeting.update({
@@ -419,9 +427,12 @@ export class MeetingsService {
             });
           }
 
-          return { ownerUserId: existing.userId, alreadyUpToDate: false };
-        },
-      );
+          return {
+            ownerUserId: existing.userId,
+            meetingTitle: existing.title,
+            alreadyUpToDate: false,
+          };
+        });
 
       if (alreadyUpToDate) {
         this.logger.log(
@@ -434,18 +445,46 @@ export class MeetingsService {
         `[AWS Webhook Salvo com Sucesso] meetingId=${dto.meetingId} | score=${resolvedScore} | itens=${normalizedActionItems.length}`,
       );
 
+      const serializedActionItems = normalizedActionItems.map(
+        ({ type, description }) => ({
+          type,
+          description,
+        }),
+      );
+
       this.meetingsGateway.emitMeetingAnalyzed(ownerUserId, {
         meetingId: dto.meetingId,
         status: targetStatus,
         complianceScore: resolvedScore,
         type: dto.type ?? null,
         notes: resolvedNotes,
-        actionItems: normalizedActionItems.map(({ type, description }) => ({
-          type,
-          description,
-        })),
+        actionItems: serializedActionItems,
         ...(dto.audioUrl ? { audioUrl: dto.audioUrl } : {}),
       });
+
+      // Disparo assíncrono e não-bloqueante de Outbound Webhooks (CRM/Slack/Zapier).
+      // Só ocorre após commit da transação e nunca em entregas duplicadas (idempotência).
+      if (this.webhooksService && targetStatus === MeetingStatus.COMPLETED) {
+        void this.webhooksService
+          .dispatchForMeeting(ownerUserId, {
+            id: dto.meetingId,
+            title: meetingTitle,
+            status: targetStatus,
+            meetingType: dto.type ?? null,
+            complianceScore: resolvedScore,
+            summary: resolvedNotes,
+            actionItems: serializedActionItems,
+          })
+          .catch((webhookError) => {
+            this.logger.warn(
+              `Falha não-bloqueante ao disparar webhooks externos para meetingId=${dto.meetingId}: ${
+                webhookError instanceof Error
+                  ? webhookError.message
+                  : String(webhookError)
+              }`,
+            );
+          });
+      }
     } catch (error) {
       if (error instanceof HttpException) throw error;
       this.logger.error(`Webhook failed for meeting ${dto.meetingId}`, error);

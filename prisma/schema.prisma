@@ -45,7 +45,8 @@ model User {
   createdAt        DateTime @default(now())
   updatedAt        DateTime @updatedAt
 
-  meetings Meeting[]
+  meetings         Meeting[]
+  webhookEndpoints WebhookEndpoint[]
 
   @@map("users")
 }
@@ -95,4 +96,40 @@ model ActionItem {
 
   @@index([meetingId, type])
   @@map("action_items")
+}
+
+model WebhookEndpoint {
+  id                  String   @id @default(uuid()) @db.Uuid
+  userId              String   @db.Uuid
+  name                String
+  url                 String
+  secret              String // segredo HMAC-SHA256 — NUNCA expor em GET ou logs
+  events              String[] // allowlist: MEETING_COMPLETED, LOW_COMPLIANCE_ALERT
+  complianceThreshold Int      @default(70)
+  isActive            Boolean  @default(true)
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  user       User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  deliveries WebhookDelivery[]
+
+  @@index([userId, isActive])
+  @@map("webhook_endpoints")
+}
+
+model WebhookDelivery {
+  id           String   @id @default(uuid()) @db.Uuid
+  webhookId    String   @db.Uuid
+  meetingId    String?  @db.Uuid
+  event        String
+  statusCode   Int?
+  success      Boolean
+  errorMessage String?
+  durationMs   Int
+  createdAt    DateTime @default(now())
+
+  webhook WebhookEndpoint @relation(fields: [webhookId], references: [id], onDelete: Cascade)
+
+  @@index([webhookId, createdAt])
+  @@map("webhook_deliveries")
 }

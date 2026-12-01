@@ -10,6 +10,7 @@ import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import { ActionItemType, MeetingStatus, Plan } from '@prisma/client';
 import { vi } from 'vitest';
+import { WebhooksService } from '../integrations/webhooks.service.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { CreateUploadUrlDto } from './dto/create-upload-url.dto.js';
 import { MeetingsGateway } from './meetings.gateway.js';
@@ -32,6 +33,7 @@ describe('MeetingsService & MeetingsGateway', () => {
       meeting: {
         findUnique: vi.fn().mockResolvedValue({
           id: MEETING_ID,
+          title: 'Reunião iFood',
           userId: OWNER_ID,
           status: MeetingStatus.PENDING,
           audioUrl: null,
@@ -120,7 +122,12 @@ describe('MeetingsService & MeetingsGateway', () => {
       }),
     } as unknown as ConfigService;
 
-    const service = new MeetingsService(prisma, gateway, config);
+    const dispatchForMeetingMock = vi.fn().mockResolvedValue(undefined);
+    const webhooksService = {
+      dispatchForMeeting: dispatchForMeetingMock,
+    } as unknown as WebhooksService;
+
+    const service = new MeetingsService(prisma, gateway, config, webhooksService);
     return {
       service,
       tx,
@@ -132,6 +139,7 @@ describe('MeetingsService & MeetingsGateway', () => {
       serverTo,
       roomEmit,
       serverEmit,
+      dispatchForMeetingMock,
     };
   };
 
@@ -340,9 +348,10 @@ describe('MeetingsService & MeetingsGateway', () => {
       actionItems: ['Enviar contrato', 'Agendar kickoff'],
     };
 
-    // 1ª entrega: reunião estava PENDING -> grava tudo e emite WebSocket
+    // 1ª entrega: reunião estava PENDING -> grava tudo e emite WebSocket + Outbound Webhooks
     tx.meeting.findUnique.mockResolvedValueOnce({
       id: MEETING_ID,
+      title: 'Reunião iFood',
       userId: OWNER_ID,
       status: MeetingStatus.PENDING,
       audioUrl: null,
@@ -358,6 +367,7 @@ describe('MeetingsService & MeetingsGateway', () => {
     // 2ª entrega duplicada: reunião já está COMPLETED com os mesmos dados -> 200 OK sem duplicar nem reescrever
     tx.meeting.findUnique.mockResolvedValueOnce({
       id: MEETING_ID,
+      title: 'Reunião iFood',
       userId: OWNER_ID,
       status: MeetingStatus.COMPLETED,
       audioUrl: OWNER_AUDIO,
@@ -374,5 +384,63 @@ describe('MeetingsService & MeetingsGateway', () => {
     expect(tx.actionItem.deleteMany).toHaveBeenCalledTimes(1);
     expect(tx.actionItem.createMany).toHaveBeenCalledTimes(1);
     expect(roomEmit).toHaveBeenCalledTimes(1);
+  });
+
+  it('outbound webhooks: dispara 1x após commit, não re-dispara em entrega duplicada e não falha o webhook AWS em caso de erro de rede', async () => {
+    const { service, tx, dispatchForMeetingMock } = createService();
+
+    const payload = {
+      meetingId: MEETING_ID,
+      status: MeetingStatus.COMPLETED,
+      audioUrl: OWNER_AUDIO,
+      complianceScore: 62,
+      type: 'FOLLOW_UP' as const,
+      notes: 'Resumo: Score abaixo da meta',
+      actionItems: ['Revisar script'],
+    };
+
+    // Simula erro inesperado na camada de outbound webhook
+    dispatchForMeetingMock.mockRejectedValueOnce(
+      new Error('Simulated network failure'),
+    );
+
+    tx.meeting.findUnique.mockResolvedValueOnce({
+      id: MEETING_ID,
+      title: 'Reunião iFood',
+      userId: OWNER_ID,
+      status: MeetingStatus.PENDING,
+      audioUrl: null,
+      complianceScore: null,
+      actionItems: [],
+    });
+
+    // Mesmo com rejeição no outbound webhook, processAwsWebhook responde com sucesso
+    const first = await service.processAwsWebhook(payload);
+    expect(first).toEqual({ meetingId: MEETING_ID });
+    expect(dispatchForMeetingMock).toHaveBeenCalledTimes(1);
+    expect(dispatchForMeetingMock).toHaveBeenCalledWith(OWNER_ID, {
+      id: MEETING_ID,
+      title: 'Reunião iFood',
+      status: MeetingStatus.COMPLETED,
+      meetingType: 'FOLLOW_UP',
+      complianceScore: 62,
+      summary: 'Resumo: Score abaixo da meta',
+      actionItems: [{ type: ActionItemType.TASK, description: 'Revisar script' }],
+    });
+
+    // 2ª entrega duplicada (idempotente) -> NÃO dispara webhooks externos novamente
+    tx.meeting.findUnique.mockResolvedValueOnce({
+      id: MEETING_ID,
+      title: 'Reunião iFood',
+      userId: OWNER_ID,
+      status: MeetingStatus.COMPLETED,
+      audioUrl: OWNER_AUDIO,
+      complianceScore: { score: '62.00', notes: 'Resumo: Score abaixo da meta' },
+      actionItems: [{ type: ActionItemType.TASK, description: 'Revisar script' }],
+    });
+
+    const second = await service.processAwsWebhook(payload);
+    expect(second).toEqual({ meetingId: MEETING_ID });
+    expect(dispatchForMeetingMock).toHaveBeenCalledTimes(1);
   });
 });

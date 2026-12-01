@@ -1,0 +1,280 @@
+import { NotFoundException } from '@nestjs/common';
+import { createHmac } from 'node:crypto';
+import { describe, expect, it, vi } from 'vitest';
+import type { PrismaService } from '../prisma/prisma.service.js';
+import {
+  maskWebhookSecret,
+  signWebhookPayload,
+  WebhooksService,
+} from './webhooks.service.js';
+
+const USER_A = '11111111-1111-4111-8111-111111111111';
+const USER_B = '22222222-2222-4222-8222-222222222222';
+const WEBHOOK_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+const MEETING_ID = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+
+const PUBLIC_LOOKUP = vi.fn().mockResolvedValue([
+  { address: '54.86.9.50', family: 4 },
+]);
+
+function makePrismaMock() {
+  const endpointCreate = vi.fn();
+  const endpointFindMany = vi.fn();
+  const endpointFindFirst = vi.fn();
+  const endpointUpdate = vi.fn();
+  const endpointDeleteMany = vi.fn();
+  const deliveryCreate = vi.fn().mockResolvedValue({ id: 'del-1' });
+
+  const prisma = {
+    webhookEndpoint: {
+      create: endpointCreate,
+      findMany: endpointFindMany,
+      findFirst: endpointFindFirst,
+      update: endpointUpdate,
+      deleteMany: endpointDeleteMany,
+    },
+    webhookDelivery: {
+      create: deliveryCreate,
+    },
+  } as unknown as PrismaService;
+
+  return {
+    prisma,
+    endpointCreate,
+    endpointFindMany,
+    endpointFindFirst,
+    endpointUpdate,
+    endpointDeleteMany,
+    deliveryCreate,
+  };
+}
+
+describe('WebhooksService', () => {
+  it('gera assinatura HMAC-SHA256 determinística sobre ${timestamp}.${rawBody}', () => {
+    const secret = '0123456789abcdef0123456789abcdef';
+    const timestamp = 1733060000;
+    const rawBody = JSON.stringify({ event: 'MEETING_COMPLETED', ok: true });
+
+    const expected = `sha256=${createHmac('sha256', secret)
+      .update(`${timestamp}.${rawBody}`)
+      .digest('hex')}`;
+
+    expect(signWebhookPayload(secret, timestamp, rawBody)).toBe(expected);
+    expect(maskWebhookSecret(secret)).toBe('whsec_...cdef');
+  });
+
+  it('retorna secret em texto puro apenas na criação e mascara na listagem GET', async () => {
+    const { prisma, endpointCreate, endpointFindMany } = makePrismaMock();
+    const now = new Date();
+
+    endpointCreate.mockImplementation(
+      async (args: {
+        data: {
+          userId: string;
+          name: string;
+          url: string;
+          secret: string;
+          events: string[];
+          complianceThreshold: number;
+          isActive: boolean;
+        };
+      }) => ({
+        id: WEBHOOK_ID,
+        ...args.data,
+        createdAt: now,
+        updatedAt: now,
+      }),
+    );
+
+    const service = new WebhooksService(prisma, {
+      lookupFn: PUBLIC_LOOKUP,
+      retryDelaysMs: [0, 0],
+    });
+
+    const created = await service.create(USER_A, {
+      name: 'Zapier CRM',
+      url: 'https://hooks.zapier.com/hooks/catch/1/2/',
+      events: ['MEETING_COMPLETED', 'MEETING_COMPLETED'],
+    });
+
+    expect(created.secret).toMatch(/^[0-9a-f]{64}$/);
+    expect(created.secretPreview).toBe(`whsec_...${created.secret.slice(-4)}`);
+    expect(created.events).toEqual(['MEETING_COMPLETED']);
+
+    endpointFindMany.mockResolvedValue([
+      {
+        id: WEBHOOK_ID,
+        userId: USER_A,
+        name: 'Zapier CRM',
+        url: 'https://hooks.zapier.com/hooks/catch/1/2/',
+        secret: created.secret,
+        events: ['MEETING_COMPLETED'],
+        complianceThreshold: 70,
+        isActive: true,
+        createdAt: now,
+        updatedAt: now,
+        deliveries: [],
+      },
+    ]);
+
+    const listed = await service.findAllByUser(USER_A);
+    expect(listed).toHaveLength(1);
+    expect(listed[0].secretPreview).toBe(`whsec_...${created.secret.slice(-4)}`);
+    expect('secret' in listed[0]).toBe(false);
+  });
+
+  it('garante isolamento multi-tenant (anti-IDOR) em update, remove e sendTestWebhook', async () => {
+    const { prisma, endpointFindFirst, endpointDeleteMany } = makePrismaMock();
+    endpointFindFirst.mockResolvedValue(null);
+    endpointDeleteMany.mockResolvedValue({ count: 0 });
+
+    const service = new WebhooksService(prisma, {
+      lookupFn: PUBLIC_LOOKUP,
+      retryDelaysMs: [0, 0],
+    });
+
+    await expect(
+      service.update(USER_A, WEBHOOK_ID, { name: 'Alterado por invasor' }),
+    ).rejects.toThrow(NotFoundException);
+
+    await expect(service.remove(USER_A, WEBHOOK_ID)).rejects.toThrow(
+      NotFoundException,
+    );
+
+    await expect(service.sendTestWebhook(USER_A, WEBHOOK_ID)).rejects.toThrow(
+      NotFoundException,
+    );
+
+    expect(endpointFindFirst).toHaveBeenCalledWith({
+      where: { id: WEBHOOK_ID, userId: USER_A },
+    });
+    expect(endpointDeleteMany).toHaveBeenCalledWith({
+      where: { id: WEBHOOK_ID, userId: USER_A },
+    });
+  });
+
+  it('envia headers HMAC corretos e dispara LOW_COMPLIANCE_ALERT apenas quando score < threshold', async () => {
+    const { prisma, endpointFindMany, deliveryCreate } = makePrismaMock();
+    const secret = 'a'.repeat(64);
+
+    endpointFindMany.mockResolvedValue([
+      {
+        id: WEBHOOK_ID,
+        userId: USER_B,
+        name: 'CRM + Alerta Slack',
+        url: 'https://hooks.slack.com/services/T00/B00/XXX',
+        secret,
+        events: ['MEETING_COMPLETED', 'LOW_COMPLIANCE_ALERT'],
+        complianceThreshold: 70,
+        isActive: true,
+      },
+    ]);
+
+    const fetchFn = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ ok: true }), { status: 200 }),
+    );
+
+    const service = new WebhooksService(prisma, {
+      fetchFn: fetchFn as unknown as typeof fetch,
+      lookupFn: PUBLIC_LOOKUP,
+      retryDelaysMs: [0, 0],
+    });
+
+    // Score 55 < 70 -> deve disparar MEETING_COMPLETED e LOW_COMPLIANCE_ALERT
+    await service.dispatchForMeeting(USER_B, {
+      id: MEETING_ID,
+      title: 'Discovery Enterprise',
+      status: 'COMPLETED',
+      meetingType: 'SALES_DISCOVERY',
+      complianceScore: 55,
+      summary: 'Faltou próximo passo claro.',
+      actionItems: [{ type: 'ACTION_ITEM', description: 'Enviar proposta' }],
+    });
+
+    expect(fetchFn).toHaveBeenCalledTimes(2);
+    expect(deliveryCreate).toHaveBeenCalledTimes(2);
+
+    const [firstUrl, firstInit] = fetchFn.mock.calls[0] as [
+      string,
+      RequestInit,
+    ];
+    expect(firstUrl).toBe('https://hooks.slack.com/services/T00/B00/XXX');
+    const headers = firstInit.headers as Record<string, string>;
+    const body = firstInit.body as string;
+    expect(headers['X-SalesIntel-Event']).toBe('MEETING_COMPLETED');
+    expect(headers['X-SalesIntel-Signature']).toBe(
+      signWebhookPayload(secret, Number(headers['X-SalesIntel-Timestamp']), body),
+    );
+
+    const [, secondInit] = fetchFn.mock.calls[1] as [string, RequestInit];
+    const secondHeaders = secondInit.headers as Record<string, string>;
+    expect(secondHeaders['X-SalesIntel-Event']).toBe('LOW_COMPLIANCE_ALERT');
+
+    // Score 85 >= 70 -> dispara APENAS MEETING_COMPLETED
+    fetchFn.mockClear();
+    await service.dispatchForMeeting(USER_B, {
+      id: MEETING_ID,
+      title: 'Fechamento',
+      status: 'COMPLETED',
+      meetingType: 'SALES_DEMO',
+      complianceScore: 85,
+      summary: 'Excelente aderência.',
+      actionItems: [],
+    });
+
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+    const [, onlyInit] = fetchFn.mock.calls[0] as [string, RequestInit];
+    expect((onlyInit.headers as Record<string, string>)['X-SalesIntel-Event']).toBe(
+      'MEETING_COMPLETED',
+    );
+  });
+
+  it('faz retry em HTTP 5xx / erro de rede, mas NÃO faz retry em HTTP 4xx', async () => {
+    const { prisma, endpointFindFirst, deliveryCreate } = makePrismaMock();
+    endpointFindFirst.mockResolvedValue({
+      id: WEBHOOK_ID,
+      userId: USER_A,
+      name: 'CRM',
+      url: 'https://crm.example.com/webhook',
+      secret: 'b'.repeat(64),
+      events: ['MEETING_COMPLETED'],
+      complianceThreshold: 70,
+      isActive: true,
+    });
+
+    // Cenário 1: 500 -> 502 -> 200 (2 retries com sucesso na 3a tentativa)
+    const fetch5xxThenOk = vi
+      .fn()
+      .mockResolvedValueOnce(new Response('err', { status: 500 }))
+      .mockResolvedValueOnce(new Response('bad gw', { status: 502 }))
+      .mockResolvedValueOnce(new Response('ok', { status: 200 }));
+
+    const serviceRetry = new WebhooksService(prisma, {
+      fetchFn: fetch5xxThenOk as unknown as typeof fetch,
+      lookupFn: PUBLIC_LOOKUP,
+      retryDelaysMs: [0, 0],
+    });
+
+    const resultOk = await serviceRetry.sendTestWebhook(USER_A, WEBHOOK_ID);
+    expect(resultOk.success).toBe(true);
+    expect(resultOk.statusCode).toBe(200);
+    expect(fetch5xxThenOk).toHaveBeenCalledTimes(3);
+
+    // Cenário 2: 400 Bad Request -> não deve refazer tentativas
+    const fetch4xx = vi
+      .fn()
+      .mockResolvedValue(new Response('bad request', { status: 400 }));
+
+    const serviceNoRetry = new WebhooksService(prisma, {
+      fetchFn: fetch4xx as unknown as typeof fetch,
+      lookupFn: PUBLIC_LOOKUP,
+      retryDelaysMs: [0, 0],
+    });
+
+    const result400 = await serviceNoRetry.sendTestWebhook(USER_A, WEBHOOK_ID);
+    expect(result400.success).toBe(false);
+    expect(result400.statusCode).toBe(400);
+    expect(fetch4xx).toHaveBeenCalledTimes(1);
+    expect(deliveryCreate).toHaveBeenCalledTimes(2);
+  });
+});
