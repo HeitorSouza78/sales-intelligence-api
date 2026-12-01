@@ -57,6 +57,13 @@ describe('MeetingsService & MeetingsGateway', () => {
         title: 'Reunião iFood',
         status: MeetingStatus.COMPLETED,
         createdAt: new Date('2026-11-17T10:00:00Z'),
+        complianceScore: {
+          score: '90.00',
+          notes: 'Categoria: NEGOTIATION\n\nResumo: Teste',
+        },
+        _count: {
+          actionItems: 3,
+        },
       },
     ]);
     const findFirstMock = vi.fn().mockResolvedValue({
@@ -143,15 +150,35 @@ describe('MeetingsService & MeetingsGateway', () => {
     };
   };
 
-  it('lista apenas as reuniões do usuário do JWT', async () => {
+  it('lista apenas as reuniões do usuário do JWT com projeção enriquecida (score, categoria e contagem de itens)', async () => {
     const { service, findManyMock } = createService();
     const items = await service.findAllByUser(OWNER_ID);
 
     expect(items).toHaveLength(1);
+    expect(items[0]).toEqual({
+      id: MEETING_ID,
+      title: 'Reunião iFood',
+      status: MeetingStatus.COMPLETED,
+      createdAt: new Date('2026-11-17T10:00:00Z'),
+      complianceScore: 90,
+      meetingType: 'NEGOTIATION',
+      actionItemsCount: 3,
+    });
     expect(findManyMock).toHaveBeenCalledWith({
       where: { userId: OWNER_ID },
       orderBy: { createdAt: 'desc' },
-      select: { id: true, title: true, status: true, createdAt: true },
+      select: {
+        id: true,
+        title: true,
+        status: true,
+        createdAt: true,
+        complianceScore: {
+          select: { score: true, notes: true },
+        },
+        _count: {
+          select: { actionItems: true },
+        },
+      },
     });
   });
 

@@ -37,6 +37,19 @@ export interface MeetingListItem {
   title: string;
   status: MeetingStatus;
   createdAt: Date;
+  complianceScore: number | null;
+  meetingType: string | null;
+  actionItemsCount: number;
+}
+
+function extractMeetingTypeFromNotes(
+  notes: string | null | undefined,
+): string | null {
+  if (!notes) return null;
+  const match = notes.match(
+    /Categoria:\s*(DEMO|NEGOTIATION|FOLLOW_UP|CLOSING)/i,
+  );
+  return match ? match[1].toUpperCase() : null;
 }
 
 export interface MeetingDetailResponse {
@@ -100,7 +113,7 @@ export class MeetingsService {
   }
 
   async findAllByUser(userId: string): Promise<MeetingListItem[]> {
-    return this.prisma.meeting.findMany({
+    const rows = await this.prisma.meeting.findMany({
       where: { userId },
       orderBy: { createdAt: 'desc' },
       select: {
@@ -108,8 +121,30 @@ export class MeetingsService {
         title: true,
         status: true,
         createdAt: true,
+        complianceScore: {
+          select: {
+            score: true,
+            notes: true,
+          },
+        },
+        _count: {
+          select: {
+            actionItems: true,
+          },
+        },
       },
     });
+
+    return rows.map((row) => ({
+      id: row.id,
+      title: row.title,
+      status: row.status,
+      createdAt: row.createdAt,
+      complianceScore:
+        row.complianceScore !== null ? Number(row.complianceScore.score) : null,
+      meetingType: extractMeetingTypeFromNotes(row.complianceScore?.notes),
+      actionItemsCount: row._count.actionItems,
+    }));
   }
 
   async findOneById(
