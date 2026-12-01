@@ -30,9 +30,14 @@ describe('MeetingsService & MeetingsGateway', () => {
   const createService = () => {
     const tx = {
       meeting: {
-        findUnique: vi
-          .fn()
-          .mockResolvedValue({ id: MEETING_ID, userId: OWNER_ID }),
+        findUnique: vi.fn().mockResolvedValue({
+          id: MEETING_ID,
+          userId: OWNER_ID,
+          status: MeetingStatus.PENDING,
+          audioUrl: null,
+          complianceScore: null,
+          actionItems: [],
+        }),
         update: vi.fn().mockResolvedValue({}),
         create: vi.fn(),
       },
@@ -320,5 +325,54 @@ describe('MeetingsService & MeetingsGateway', () => {
     await expect(
       service.createUploadUrl(OWNER_ID, { title: 'Teste', fileSize: 1024 }),
     ).rejects.toThrow(UnauthorizedException);
+  });
+
+  it('idempotência (entrega at-least-once SQS): chamar processAwsWebhook duas vezes não duplica actionItems', async () => {
+    const { service, tx, roomEmit } = createService();
+
+    const payload = {
+      meetingId: MEETING_ID,
+      status: MeetingStatus.COMPLETED,
+      audioUrl: OWNER_AUDIO,
+      complianceScore: 90,
+      type: 'FOLLOW_UP' as const,
+      notes: 'Resumo: Proposta aceita',
+      actionItems: ['Enviar contrato', 'Agendar kickoff'],
+    };
+
+    // 1ª entrega: reunião estava PENDING -> grava tudo e emite WebSocket
+    tx.meeting.findUnique.mockResolvedValueOnce({
+      id: MEETING_ID,
+      userId: OWNER_ID,
+      status: MeetingStatus.PENDING,
+      audioUrl: null,
+      complianceScore: null,
+      actionItems: [],
+    });
+    const first = await service.processAwsWebhook(payload);
+    expect(first).toEqual({ meetingId: MEETING_ID });
+    expect(tx.actionItem.deleteMany).toHaveBeenCalledTimes(1);
+    expect(tx.actionItem.createMany).toHaveBeenCalledTimes(1);
+    expect(roomEmit).toHaveBeenCalledTimes(1);
+
+    // 2ª entrega duplicada: reunião já está COMPLETED com os mesmos dados -> 200 OK sem duplicar nem reescrever
+    tx.meeting.findUnique.mockResolvedValueOnce({
+      id: MEETING_ID,
+      userId: OWNER_ID,
+      status: MeetingStatus.COMPLETED,
+      audioUrl: OWNER_AUDIO,
+      complianceScore: { score: '90.00', notes: 'Resumo: Proposta aceita' },
+      actionItems: [
+        { type: ActionItemType.TASK, description: 'Enviar contrato' },
+        { type: ActionItemType.TASK, description: 'Agendar kickoff' },
+      ],
+    });
+    const second = await service.processAwsWebhook(payload);
+    expect(second).toEqual({ meetingId: MEETING_ID });
+    expect(tx.meeting.update).toHaveBeenCalledTimes(1);
+    expect(tx.complianceScore.upsert).toHaveBeenCalledTimes(1);
+    expect(tx.actionItem.deleteMany).toHaveBeenCalledTimes(1);
+    expect(tx.actionItem.createMany).toHaveBeenCalledTimes(1);
+    expect(roomEmit).toHaveBeenCalledTimes(1);
   });
 });

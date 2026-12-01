@@ -52,6 +52,10 @@ lerna-debug.log*
 # build artifacts / lambda packages
 infra/dist/
 
+# Python bytecode
+__pycache__/
+*.pyc
+
 # Runtime data
 pids
 *.pid

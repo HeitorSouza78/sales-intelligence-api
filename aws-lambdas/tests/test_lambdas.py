@@ -199,5 +199,122 @@ class TestLambda2BedrockTiering(unittest.TestCase):
             self.assertEqual(kwargs["modelId"], "amazon.nova-lite-v1:0")
 
 
+class TestHybridS3AndSqsHandlers(unittest.TestCase):
+    """Testes da Fase 4: evento S3 direto, encapsulado em SQS, s3:TestEvent e batchItemFailures."""
+
+    def setUp(self) -> None:
+        self.video_s3_record = {
+            "eventSource": "aws:s3",
+            "s3": {
+                "bucket": {"name": "test-bucket"},
+                "object": {
+                    "key": "meetings/11111111-1111-4111-8111-111111111111/22222222-2222-4222-8222-222222222222/original.mp4",
+                    "size": 1024,
+                },
+            },
+        }
+        self.audio_s3_record = {
+            "eventSource": "aws:s3",
+            "s3": {
+                "bucket": {"name": "test-bucket"},
+                "object": {
+                    "key": "meetings/11111111-1111-4111-8111-111111111111/22222222-2222-4222-8222-222222222222/audio.mp3",
+                },
+            },
+        }
+
+    def test_lambda1_handles_direct_s3_event(self) -> None:
+        with patch.object(
+            lambda_function,
+            "process_video",
+            return_value="meetings/11111111-1111-4111-8111-111111111111/22222222-2222-4222-8222-222222222222/audio.mp3",
+        ) as mock_proc:
+            res = lambda_function.lambda_handler({"Records": [self.video_s3_record]}, None)
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(len(res["processed"]), 1)
+        mock_proc.assert_called_once()
+
+    def test_lambda1_handles_sqs_wrapped_s3_event_and_test_event(self) -> None:
+        sqs_event = {
+            "Records": [
+                {
+                    "eventSource": "aws:sqs",
+                    "messageId": "msg-test-event",
+                    "body": json.dumps({"Service": "Amazon S3", "Event": "s3:TestEvent"}),
+                },
+                {
+                    "eventSource": "aws:sqs",
+                    "messageId": "msg-valid-video",
+                    "body": json.dumps({"Records": [self.video_s3_record]}),
+                },
+            ]
+        }
+        with patch.object(
+            lambda_function, "process_video", return_value="meetings/u/m/audio.mp3"
+        ) as mock_proc:
+            res = lambda_function.lambda_handler(sqs_event, None)
+        self.assertEqual(res, {"batchItemFailures": []})
+        mock_proc.assert_called_once()
+
+    def test_lambda1_reports_partial_batch_item_failures(self) -> None:
+        sqs_event = {
+            "Records": [
+                {
+                    "eventSource": "aws:sqs",
+                    "messageId": "msg-ok",
+                    "body": json.dumps({"Records": [self.video_s3_record]}),
+                },
+                {
+                    "eventSource": "aws:sqs",
+                    "messageId": "msg-fail",
+                    "body": json.dumps({"Records": [self.video_s3_record]}),
+                },
+            ]
+        }
+        with patch.object(
+            lambda_function,
+            "process_video",
+            side_effect=["meetings/u/m/audio.mp3", RuntimeError("FFmpeg crashed")],
+        ):
+            res = lambda_function.lambda_handler(sqs_event, None)
+        self.assertEqual(res, {"batchItemFailures": [{"itemIdentifier": "msg-fail"}]})
+
+    def test_lambda2_handles_direct_s3_event(self) -> None:
+        with patch.object(
+            lambda_ai_analysis, "process_audio_record", return_value="22222222-2222-4222-8222-222222222222"
+        ) as mock_proc:
+            res = lambda_ai_analysis.lambda_handler({"Records": [self.audio_s3_record]}, None)
+        self.assertEqual(res, {"status": "ok", "processedMeetings": ["22222222-2222-4222-8222-222222222222"]})
+        mock_proc.assert_called_once()
+
+    def test_lambda2_handles_sqs_wrapped_event_test_event_and_batch_failures(self) -> None:
+        sqs_event = {
+            "Records": [
+                {
+                    "eventSource": "aws:sqs",
+                    "messageId": "msg-s3-test",
+                    "body": json.dumps({"Service": "Amazon S3", "Event": "s3:TestEvent"}),
+                },
+                {
+                    "eventSource": "aws:sqs",
+                    "messageId": "msg-audio-ok",
+                    "body": json.dumps({"Records": [self.audio_s3_record]}),
+                },
+                {
+                    "eventSource": "aws:sqs",
+                    "messageId": "msg-audio-fail",
+                    "body": json.dumps({"Records": [self.audio_s3_record]}),
+                },
+            ]
+        }
+        with patch.object(
+            lambda_ai_analysis,
+            "process_audio_record",
+            side_effect=["22222222-2222-4222-8222-222222222222", RuntimeError("Bedrock throttled")],
+        ):
+            res = lambda_ai_analysis.lambda_handler(sqs_event, None)
+        self.assertEqual(res, {"batchItemFailures": [{"itemIdentifier": "msg-audio-fail"}]})
+
+
 if __name__ == "__main__":
     unittest.main()

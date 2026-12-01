@@ -28,6 +28,7 @@ Variáveis de ambiente (opcionais):
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -307,28 +308,87 @@ def process_video(source: SourceVideo, declared_size: int) -> str:
 
 
 # --------------------------------------------------------------------------- #
-# Handler
+# Handler (Compatível com S3 direto e SQS + ReportBatchItemFailures)
 # --------------------------------------------------------------------------- #
 
 
-def lambda_handler(event: S3Event, context: Any) -> dict[str, Any]:
-    """Ponto de entrada da Lambda (evento ``s3:ObjectCreated:*``).
+def extract_s3_records_from_sqs_body(body: str) -> list[S3EventRecord]:
+    """Extrai registros S3 do body JSON de uma mensagem SQS.
 
-    Todos os registros são tentados; se algum falhar, a exceção é relançada
-    ao final para que o Lambda aplique retry / DLQ (invocação assíncrona).
-    O reprocessamento é idempotente: o audio.mp3 é sobrescrito.
+    Ignora ``s3:TestEvent`` (enviado pelo S3 ao configurar notificação na fila)
+    retornando lista vazia para evitar falsas falhas indo para a DLQ.
     """
+    try:
+        payload = json.loads(body)
+    except json.JSONDecodeError as exc:
+        raise AudioExtractionError(f"Body SQS não é JSON válido: {exc}") from exc
+
+    if not isinstance(payload, dict):
+        raise AudioExtractionError("Body SQS deve ser um objeto JSON")
+
+    if payload.get("Event") == "s3:TestEvent":
+        logger.info("Ignorando evento s3:TestEvent recebido via SQS.")
+        return []
+
+    records = payload.get("Records")
+    if not isinstance(records, list):
+        raise AudioExtractionError("Mensagem SQS sem lista 'Records' de eventos S3")
+    return records
+
+
+def _process_single_s3_record(record: S3EventRecord) -> str:
+    source = parse_record(record)
+    declared_size = int(record["s3"]["object"].get("size", 0))
+    audio_key = process_video(source, declared_size)
+    logger.info("Áudio extraído com sucesso: %s", audio_key)
+    return audio_key
+
+
+def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
+    """Ponto de entrada híbrido: aceita evento S3 direto ou lote SQS.
+
+    * Em eventos SQS: retorna ``{"batchItemFailures": [...]}`` para falha
+      parcial de lote (``ReportBatchItemFailures``).
+    * Em eventos S3 diretos: mantém comportamento anterior (relança em falha).
+    """
+    if event.get("Event") == "s3:TestEvent":
+        logger.info("Ignorando evento s3:TestEvent direto.")
+        return {"status": "ok", "processed": []}
+
     records = event.get("Records", [])
+    is_sqs_event = any(r.get("eventSource") == "aws:sqs" for r in records)
+
+    if is_sqs_event:
+        batch_item_failures: list[dict[str, str]] = []
+        for sqs_record in records:
+            message_id = str(sqs_record.get("messageId", ""))
+            try:
+                s3_records = extract_s3_records_from_sqs_body(
+                    str(sqs_record.get("body", ""))
+                )
+                for s3_record in s3_records:
+                    _process_single_s3_record(s3_record)
+            except AudioExtractionError as exc:
+                logger.error("Falha SQS messageId=%s: %s", message_id, exc)
+                if message_id:
+                    batch_item_failures.append({"itemIdentifier": message_id})
+            except (ClientError, BotoCoreError):
+                logger.exception("Erro S3 em SQS messageId=%s", message_id)
+                if message_id:
+                    batch_item_failures.append({"itemIdentifier": message_id})
+            except Exception:
+                logger.exception("Erro inesperado em SQS messageId=%s", message_id)
+                if message_id:
+                    batch_item_failures.append({"itemIdentifier": message_id})
+
+        return {"batchItemFailures": batch_item_failures}
+
     processed: list[str] = []
     failures: list[str] = []
 
     for record in records:
         try:
-            source = parse_record(record)
-            declared_size = int(record["s3"]["object"].get("size", 0))
-            audio_key = process_video(source, declared_size)
-            processed.append(audio_key)
-            logger.info("Áudio extraído com sucesso: %s", audio_key)
+            processed.append(_process_single_s3_record(record))
         except AudioExtractionError as exc:
             logger.error("Falha de processamento: %s", exc)
             failures.append(str(exc))

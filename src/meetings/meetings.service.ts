@@ -325,61 +325,110 @@ export class MeetingsService {
       })
       .filter((item) => item.description.length > 0);
 
+    const targetStatus = dto.status ?? MeetingStatus.COMPLETED;
+
     try {
-      const ownerUserId = await this.prisma.$transaction(async (tx) => {
-        const existing = await tx.meeting.findUnique({
-          where: { id: dto.meetingId },
-          select: { id: true, userId: true },
-        });
-
-        // Sem fallback: o webhook nunca cria reuniões nem atribui dono arbitrário.
-        if (!existing) {
-          throw new NotFoundException(`Meeting ${dto.meetingId} not found`);
-        }
-
-        // Garante que o audioUrl pertence ao prefixo do dono e da reunião.
-        if (
-          dto.audioUrl &&
-          !dto.audioUrl.includes(`meetings/${existing.userId}/${existing.id}/`)
-        ) {
-          throw new BadRequestException(
-            'audioUrl does not belong to this meeting',
-          );
-        }
-
-        await tx.meeting.update({
-          where: { id: dto.meetingId },
-          data: {
-            status: dto.status ?? MeetingStatus.COMPLETED,
-            ...(dto.audioUrl ? { audioUrl: dto.audioUrl } : {}),
-          },
-        });
-
-        await tx.complianceScore.upsert({
-          where: { meetingId: dto.meetingId },
-          update: {
-            score: resolvedScore,
-            notes: resolvedNotes,
-          },
-          create: {
-            meetingId: dto.meetingId,
-            score: resolvedScore,
-            notes: resolvedNotes,
-          },
-        });
-
-        await tx.actionItem.deleteMany({
-          where: { meetingId: dto.meetingId },
-        });
-
-        if (normalizedActionItems.length > 0) {
-          await tx.actionItem.createMany({
-            data: normalizedActionItems,
+      const { ownerUserId, alreadyUpToDate } = await this.prisma.$transaction(
+        async (tx) => {
+          const existing = await tx.meeting.findUnique({
+            where: { id: dto.meetingId },
+            select: {
+              id: true,
+              userId: true,
+              status: true,
+              audioUrl: true,
+              complianceScore: {
+                select: { score: true, notes: true },
+              },
+              actionItems: {
+                select: { type: true, description: true },
+                orderBy: { createdAt: 'asc' },
+              },
+            },
           });
-        }
 
-        return existing.userId;
-      });
+          // Sem fallback: o webhook nunca cria reuniões nem atribui dono arbitrário.
+          if (!existing) {
+            throw new NotFoundException(`Meeting ${dto.meetingId} not found`);
+          }
+
+          // Garante que o audioUrl pertence ao prefixo do dono e da reunião.
+          if (
+            dto.audioUrl &&
+            !dto.audioUrl.includes(
+              `meetings/${existing.userId}/${existing.id}/`,
+            )
+          ) {
+            throw new BadRequestException(
+              'audioUrl does not belong to this meeting',
+            );
+          }
+
+          // Idempotência estrita (entrega at-least-once do SQS): se a reunião já
+          // está COMPLETED com exatamente o mesmo estado, retorna 200 OK sem reescrever.
+          const sameActionItems =
+            existing.actionItems.length === normalizedActionItems.length &&
+            existing.actionItems.every(
+              (item, idx) =>
+                item.type === normalizedActionItems[idx].type &&
+                item.description === normalizedActionItems[idx].description,
+            );
+          const sameAudioUrl =
+            !dto.audioUrl || existing.audioUrl === dto.audioUrl;
+          const isDuplicateDelivery =
+            existing.status === MeetingStatus.COMPLETED &&
+            targetStatus === MeetingStatus.COMPLETED &&
+            sameAudioUrl &&
+            existing.complianceScore !== null &&
+            Number(existing.complianceScore.score) === resolvedScore &&
+            (existing.complianceScore.notes ?? null) === resolvedNotes &&
+            sameActionItems;
+
+          if (isDuplicateDelivery) {
+            return { ownerUserId: existing.userId, alreadyUpToDate: true };
+          }
+
+          await tx.meeting.update({
+            where: { id: dto.meetingId },
+            data: {
+              status: targetStatus,
+              ...(dto.audioUrl ? { audioUrl: dto.audioUrl } : {}),
+            },
+          });
+
+          await tx.complianceScore.upsert({
+            where: { meetingId: dto.meetingId },
+            update: {
+              score: resolvedScore,
+              notes: resolvedNotes,
+            },
+            create: {
+              meetingId: dto.meetingId,
+              score: resolvedScore,
+              notes: resolvedNotes,
+            },
+          });
+
+          await tx.actionItem.deleteMany({
+            where: { meetingId: dto.meetingId },
+          });
+
+          if (normalizedActionItems.length > 0) {
+            await tx.actionItem.createMany({
+              data: normalizedActionItems,
+            });
+          }
+
+          return { ownerUserId: existing.userId, alreadyUpToDate: false };
+        },
+      );
+
+      if (alreadyUpToDate) {
+        this.logger.log(
+          `[AWS Webhook Idempotente] meetingId=${dto.meetingId} já está COMPLETED com os mesmos dados — retornando 200 OK.`,
+        );
+        return { meetingId: dto.meetingId };
+      }
 
       this.logger.log(
         `[AWS Webhook Salvo com Sucesso] meetingId=${dto.meetingId} | score=${resolvedScore} | itens=${normalizedActionItems.length}`,
@@ -387,7 +436,7 @@ export class MeetingsService {
 
       this.meetingsGateway.emitMeetingAnalyzed(ownerUserId, {
         meetingId: dto.meetingId,
-        status: dto.status ?? MeetingStatus.COMPLETED,
+        status: targetStatus,
         complianceScore: resolvedScore,
         type: dto.type ?? null,
         notes: resolvedNotes,

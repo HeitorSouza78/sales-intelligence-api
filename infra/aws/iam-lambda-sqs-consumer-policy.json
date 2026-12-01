@@ -1,0 +1,18 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ConsumeSalesIntelligenceMainQueuesOnly",
+      "Effect": "Allow",
+      "Action": [
+        "sqs:ReceiveMessage",
+        "sqs:DeleteMessage",
+        "sqs:GetQueueAttributes"
+      ],
+      "Resource": [
+        "arn:aws:sqs:us-east-2:290330817800:sales-intelligence-video-queue",
+        "arn:aws:sqs:us-east-2:290330817800:sales-intelligence-audio-queue"
+      ]
+    }
+  ]
+}

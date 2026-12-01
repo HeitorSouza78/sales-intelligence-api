@@ -571,8 +571,63 @@ def process_audio_record(record: dict[str, Any]) -> str:
     return source.meeting_id
 
 
+def extract_s3_records_from_sqs_body(body: str) -> list[dict[str, Any]]:
+    """Extrai registros S3 encapsulados no body de uma mensagem SQS.
+
+    Ignora ``s3:TestEvent`` retornando lista vazia para não enviar falsos erros à DLQ.
+    """
+    try:
+        payload = json.loads(body)
+    except json.JSONDecodeError as exc:
+        raise PipelineAnalysisError(f"Body SQS não é JSON válido: {exc}") from exc
+
+    if not isinstance(payload, dict):
+        raise PipelineAnalysisError("Body SQS deve ser um objeto JSON.")
+
+    if payload.get("Event") == "s3:TestEvent":
+        logger.info("Ignorando evento s3:TestEvent recebido via SQS.")
+        return []
+
+    records = payload.get("Records")
+    if not isinstance(records, list):
+        raise PipelineAnalysisError("Mensagem SQS sem lista 'Records' de eventos S3.")
+    return records
+
+
 def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
+    """Handler híbrido: suporta eventos S3 diretos e lotes SQS (ReportBatchItemFailures)."""
+    if event.get("Event") == "s3:TestEvent":
+        logger.info("Ignorando evento s3:TestEvent direto.")
+        return {"status": "ok", "processedMeetings": []}
+
     records = event.get("Records", [])
+    is_sqs_event = any(r.get("eventSource") == "aws:sqs" for r in records)
+
+    if is_sqs_event:
+        batch_item_failures: list[dict[str, str]] = []
+        for sqs_record in records:
+            message_id = str(sqs_record.get("messageId", ""))
+            try:
+                s3_records = extract_s3_records_from_sqs_body(
+                    str(sqs_record.get("body", ""))
+                )
+                for s3_record in s3_records:
+                    process_audio_record(s3_record)
+            except (ClientError, BotoCoreError):
+                logger.exception(
+                    "Erro AWS em SQS messageId=%s", message_id
+                )
+                if message_id:
+                    batch_item_failures.append({"itemIdentifier": message_id})
+            except Exception:
+                logger.exception(
+                    "Erro ao processar SQS messageId=%s", message_id
+                )
+                if message_id:
+                    batch_item_failures.append({"itemIdentifier": message_id})
+
+        return {"batchItemFailures": batch_item_failures}
+
     processed_meetings: list[str] = []
     errors: list[str] = []
 

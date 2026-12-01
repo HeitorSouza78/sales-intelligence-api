@@ -1,0 +1,23 @@
+{
+  "Version": "2012-10-17",
+  "Id": "AllowS3BucketSendMessageOnly",
+  "Statement": [
+    {
+      "Sid": "AllowS3VideoBucketToSendMessage",
+      "Effect": "Allow",
+      "Principal": {
+        "Service": "s3.amazonaws.com"
+      },
+      "Action": "sqs:SendMessage",
+      "Resource": "ARN_DA_FILA_SQS",
+      "Condition": {
+        "ArnLike": {
+          "aws:SourceArn": "arn:aws:s3:::heitor-sales-intelligence-videos-dev"
+        },
+        "StringEquals": {
+          "aws:SourceAccount": "290330817800"
+        }
+      }
+    }
+  ]
+}
