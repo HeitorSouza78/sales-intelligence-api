@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import {
+  CopyObjectCommand,
   GetObjectCommand,
+  HeadObjectCommand,
   PutObjectCommand,
   S3Client,
 } from '@aws-sdk/client-s3';
@@ -13,6 +15,8 @@ import {
   InternalServerErrorException,
   Logger,
   NotFoundException,
+  OnModuleDestroy,
+  OnModuleInit,
   Optional,
   UnauthorizedException,
 } from '@nestjs/common';
@@ -31,6 +35,10 @@ import { MeetingsGateway } from './meetings.gateway.js';
 const ALLOWED_CONTENT_TYPE = 'video/mp4';
 const PRESIGNED_URL_TTL_SECONDS = 15 * 60;
 const READ_PRESIGNED_URL_TTL_SECONDS = 60 * 60; // 1 hora para reprodução no player
+export const STALE_PENDING_THRESHOLD_MS = 30 * 60 * 1000; // 30 minutos
+const STALE_SWEEP_INTERVAL_MS = 10 * 60 * 1000; // 10 minutos
+const DEFAULT_PAGE_LIMIT = 20;
+const MAX_PAGE_LIMIT = 50;
 
 export interface MeetingListItem {
   id: string;
@@ -40,6 +48,21 @@ export interface MeetingListItem {
   complianceScore: number | null;
   meetingType: string | null;
   actionItemsCount: number;
+}
+
+export interface PaginatedMeetingsResponse {
+  items: MeetingListItem[];
+  nextCursor: string | null;
+}
+
+export interface ReprocessMeetingResponse {
+  meetingId: string;
+  status: MeetingStatus;
+  mode: 'retriggered' | 'reupload';
+  uploadUrl?: string;
+  contentType?: string;
+  expiresInSeconds?: number;
+  requiredHeaders?: Record<string, string>;
 }
 
 function extractMeetingTypeFromNotes(
@@ -79,10 +102,11 @@ export interface MeetingDetailResponse {
 }
 
 @Injectable()
-export class MeetingsService {
+export class MeetingsService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(MeetingsService.name);
   private readonly s3: S3Client;
   private readonly bucket: string;
+  private staleSweepTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -112,10 +136,67 @@ export class MeetingsService {
     });
   }
 
-  async findAllByUser(userId: string): Promise<MeetingListItem[]> {
+  onModuleInit(): void {
+    this.staleSweepTimer = setInterval(() => {
+      void this.markStalePendingMeetings().catch((err) => {
+        this.logger.warn(
+          `Falha no sweep periódico de reuniões PENDING travadas: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+      });
+    }, STALE_SWEEP_INTERVAL_MS);
+    this.staleSweepTimer.unref();
+  }
+
+  onModuleDestroy(): void {
+    if (this.staleSweepTimer) {
+      clearInterval(this.staleSweepTimer);
+      this.staleSweepTimer = null;
+    }
+  }
+
+  async markStalePendingMeetings(userId?: string): Promise<number> {
+    const cutoff = new Date(Date.now() - STALE_PENDING_THRESHOLD_MS);
+    const result = await this.prisma.meeting.updateMany({
+      where: {
+        ...(userId ? { userId } : {}),
+        status: MeetingStatus.PENDING,
+        createdAt: { lt: cutoff },
+      },
+      data: {
+        status: MeetingStatus.FAILED,
+      },
+    });
+    if (result.count > 0) {
+      this.logger.warn(
+        `[Stale Pending Sweep] ${result.count} reunião(ões) PENDING há >30 min marcada(s) como FAILED.`,
+      );
+    }
+    return result.count;
+  }
+
+  async findAllByUser(
+    userId: string,
+    options?: { limit?: number; cursor?: string },
+  ): Promise<PaginatedMeetingsResponse> {
+    await this.markStalePendingMeetings(userId);
+
+    const safeLimit = Math.min(
+      MAX_PAGE_LIMIT,
+      Math.max(1, options?.limit ?? DEFAULT_PAGE_LIMIT),
+    );
+
     const rows = await this.prisma.meeting.findMany({
       where: { userId },
-      orderBy: { createdAt: 'desc' },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      take: safeLimit + 1,
+      ...(options?.cursor
+        ? {
+            cursor: { id: options.cursor },
+            skip: 1,
+          }
+        : {}),
       select: {
         id: true,
         title: true,
@@ -135,7 +216,9 @@ export class MeetingsService {
       },
     });
 
-    return rows.map((row) => ({
+    const hasMore = rows.length > safeLimit;
+    const pageRows = hasMore ? rows.slice(0, safeLimit) : rows;
+    const items: MeetingListItem[] = pageRows.map((row) => ({
       id: row.id,
       title: row.title,
       status: row.status,
@@ -145,6 +228,128 @@ export class MeetingsService {
       meetingType: extractMeetingTypeFromNotes(row.complianceScore?.notes),
       actionItemsCount: row._count.actionItems,
     }));
+
+    return {
+      items,
+      nextCursor: hasMore ? items[items.length - 1].id : null,
+    };
+  }
+
+  async removeById(id: string, userId: string): Promise<void> {
+    const deleted = await this.prisma.meeting.deleteMany({
+      where: { id, userId },
+    });
+    if (deleted.count === 0) {
+      throw new NotFoundException(`Meeting ${id} not found`);
+    }
+  }
+
+  async reprocessById(
+    id: string,
+    userId: string,
+  ): Promise<ReprocessMeetingResponse> {
+    const meeting = await this.prisma.meeting.findFirst({
+      where: { id, userId },
+      select: {
+        id: true,
+        status: true,
+        videoUrl: true,
+        createdAt: true,
+      },
+    });
+
+    if (!meeting) {
+      throw new NotFoundException(`Meeting ${id} not found`);
+    }
+
+    const isStalePending =
+      meeting.status === MeetingStatus.PENDING &&
+      Date.now() - meeting.createdAt.getTime() >= STALE_PENDING_THRESHOLD_MS;
+
+    if (meeting.status !== MeetingStatus.FAILED && !isStalePending) {
+      throw new BadRequestException(
+        'Apenas reuniões com falha ou em processamento há mais de 30 minutos podem ser reprocessadas.',
+      );
+    }
+
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: { id: true, plan: true },
+    });
+
+    if (!user) {
+      throw new UnauthorizedException('Usuário não encontrado');
+    }
+
+    const key = `meetings/${userId}/${meeting.id}/original.mp4`;
+
+    // Tenta re-disparar o pipeline S3 -> SQS copiando o vídeo existente sobre si mesmo.
+    try {
+      await this.s3.send(
+        new HeadObjectCommand({
+          Bucket: this.bucket,
+          Key: key,
+        }),
+      );
+
+      await this.s3.send(
+        new CopyObjectCommand({
+          Bucket: this.bucket,
+          CopySource: `${this.bucket}/${key}`,
+          Key: key,
+          ContentType: ALLOWED_CONTENT_TYPE,
+          Metadata: { plan: user.plan },
+          MetadataDirective: 'REPLACE',
+        }),
+      );
+
+      await this.prisma.meeting.update({
+        where: { id: meeting.id },
+        data: {
+          status: MeetingStatus.PENDING,
+          createdAt: new Date(),
+        },
+      });
+
+      return {
+        meetingId: meeting.id,
+        status: MeetingStatus.PENDING,
+        mode: 'retriggered',
+      };
+    } catch {
+      // Se o vídeo não existe no S3 (upload interrompido), gera nova Presigned URL para reenvio limpo.
+      const command = new PutObjectCommand({
+        Bucket: this.bucket,
+        Key: key,
+        ContentType: ALLOWED_CONTENT_TYPE,
+        Metadata: { plan: user.plan },
+      });
+
+      const uploadUrl = await getSignedUrl(this.s3, command, {
+        expiresIn: PRESIGNED_URL_TTL_SECONDS,
+        unsignableHeaders: new Set(['x-amz-meta-plan']),
+      });
+
+      await this.prisma.meeting.update({
+        where: { id: meeting.id },
+        data: {
+          status: MeetingStatus.PENDING,
+          createdAt: new Date(),
+        },
+      });
+
+      return {
+        meetingId: meeting.id,
+        status: MeetingStatus.PENDING,
+        mode: 'reupload',
+        uploadUrl,
+        contentType: ALLOWED_CONTENT_TYPE,
+        expiresInSeconds: PRESIGNED_URL_TTL_SECONDS,
+        requiredHeaders: {
+          'Content-Type': ALLOWED_CONTENT_TYPE,
+        },
+      };
+    }
   }
 
   async findOneById(

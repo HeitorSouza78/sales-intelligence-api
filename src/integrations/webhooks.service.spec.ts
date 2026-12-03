@@ -3,6 +3,11 @@ import { createHmac } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import type { PrismaService } from '../prisma/prisma.service.js';
 import {
+  ENCRYPTED_SECRET_PREFIX,
+  encryptWebhookSecret,
+  parseEncryptionKey,
+} from './secret-crypto.js';
+import {
   maskWebhookSecret,
   signWebhookPayload,
   WebhooksService,
@@ -12,6 +17,8 @@ const USER_A = '11111111-1111-4111-8111-111111111111';
 const USER_B = '22222222-2222-4222-8222-222222222222';
 const WEBHOOK_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const MEETING_ID = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+const TEST_ENCRYPTION_KEY_HEX = '0123456789abcdef'.repeat(4);
+const TEST_ENCRYPTION_KEY = parseEncryptionKey(TEST_ENCRYPTION_KEY_HEX);
 
 const PUBLIC_LOOKUP = vi.fn().mockResolvedValue([
   { address: '54.86.9.50', family: 4 },
@@ -86,9 +93,10 @@ describe('WebhooksService', () => {
       }),
     );
 
-    const service = new WebhooksService(prisma, {
+    const service = new WebhooksService(prisma, undefined, {
       lookupFn: PUBLIC_LOOKUP,
       retryDelaysMs: [0, 0],
+      encryptionKey: TEST_ENCRYPTION_KEY_HEX,
     });
 
     const created = await service.create(USER_A, {
@@ -101,13 +109,21 @@ describe('WebhooksService', () => {
     expect(created.secretPreview).toBe(`whsec_...${created.secret.slice(-4)}`);
     expect(created.events).toEqual(['MEETING_COMPLETED']);
 
+    // Verifica que o valor salvo no banco foi criptografado com AES-256-GCM (enc:v1:)
+    const createCall = endpointCreate.mock.calls[0] as
+      | [{ data: { secret: string } }]
+      | undefined;
+    const persistedSecret = createCall?.[0].data.secret ?? '';
+    expect(persistedSecret.startsWith(ENCRYPTED_SECRET_PREFIX)).toBe(true);
+    expect(persistedSecret).not.toContain(created.secret);
+
     endpointFindMany.mockResolvedValue([
       {
         id: WEBHOOK_ID,
         userId: USER_A,
         name: 'Zapier CRM',
         url: 'https://hooks.zapier.com/hooks/catch/1/2/',
-        secret: created.secret,
+        secret: persistedSecret,
         events: ['MEETING_COMPLETED'],
         complianceThreshold: 70,
         isActive: true,
@@ -128,9 +144,10 @@ describe('WebhooksService', () => {
     endpointFindFirst.mockResolvedValue(null);
     endpointDeleteMany.mockResolvedValue({ count: 0 });
 
-    const service = new WebhooksService(prisma, {
+    const service = new WebhooksService(prisma, undefined, {
       lookupFn: PUBLIC_LOOKUP,
       retryDelaysMs: [0, 0],
+      encryptionKey: TEST_ENCRYPTION_KEY_HEX,
     });
 
     await expect(
@@ -163,7 +180,7 @@ describe('WebhooksService', () => {
         userId: USER_B,
         name: 'CRM + Alerta Slack',
         url: 'https://hooks.slack.com/services/T00/B00/XXX',
-        secret,
+        secret: encryptWebhookSecret(secret, TEST_ENCRYPTION_KEY),
         events: ['MEETING_COMPLETED', 'LOW_COMPLIANCE_ALERT'],
         complianceThreshold: 70,
         isActive: true,
@@ -174,10 +191,11 @@ describe('WebhooksService', () => {
       new Response(JSON.stringify({ ok: true }), { status: 200 }),
     );
 
-    const service = new WebhooksService(prisma, {
+    const service = new WebhooksService(prisma, undefined, {
       fetchFn: fetchFn as unknown as typeof fetch,
       lookupFn: PUBLIC_LOOKUP,
       retryDelaysMs: [0, 0],
+      encryptionKey: TEST_ENCRYPTION_KEY_HEX,
     });
 
     // Score 55 < 70 -> deve disparar MEETING_COMPLETED e LOW_COMPLIANCE_ALERT
@@ -249,10 +267,11 @@ describe('WebhooksService', () => {
       .mockResolvedValueOnce(new Response('bad gw', { status: 502 }))
       .mockResolvedValueOnce(new Response('ok', { status: 200 }));
 
-    const serviceRetry = new WebhooksService(prisma, {
+    const serviceRetry = new WebhooksService(prisma, undefined, {
       fetchFn: fetch5xxThenOk as unknown as typeof fetch,
       lookupFn: PUBLIC_LOOKUP,
       retryDelaysMs: [0, 0],
+      encryptionKey: TEST_ENCRYPTION_KEY_HEX,
     });
 
     const resultOk = await serviceRetry.sendTestWebhook(USER_A, WEBHOOK_ID);
@@ -265,10 +284,11 @@ describe('WebhooksService', () => {
       .fn()
       .mockResolvedValue(new Response('bad request', { status: 400 }));
 
-    const serviceNoRetry = new WebhooksService(prisma, {
+    const serviceNoRetry = new WebhooksService(prisma, undefined, {
       fetchFn: fetch4xx as unknown as typeof fetch,
       lookupFn: PUBLIC_LOOKUP,
       retryDelaysMs: [0, 0],
+      encryptionKey: TEST_ENCRYPTION_KEY_HEX,
     });
 
     const result400 = await serviceNoRetry.sendTestWebhook(USER_A, WEBHOOK_ID);

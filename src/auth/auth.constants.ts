@@ -1,9 +1,12 @@
 import type { Plan, Prisma, UserRole } from '@prisma/client';
+import type { CookieOptions } from 'express';
 
 /** Access Token curto: limita a janela de abuso caso vaze. */
 export const ACCESS_TOKEN_TTL_SECONDS = 15 * 60; // 15 minutos
 /** Refresh Token longo, rotacionado a cada uso e revogável (hash no banco). */
 export const REFRESH_TOKEN_TTL_SECONDS = 7 * 24 * 60 * 60; // 7 dias
+/** Nome do cookie HttpOnly que carrega o Refresh Token. */
+export const REFRESH_COOKIE_NAME = 'refresh_token';
 
 export type TokenType = 'access' | 'refresh';
 
@@ -47,3 +50,42 @@ export interface AuthResponse extends AuthTokens {
   user: PublicUser;
 }
 
+/** Resposta pública de refresh/login: refreshToken trafega apenas no cookie HttpOnly. */
+export interface PublicAuthTokens {
+  accessToken: string;
+  tokenType: 'Bearer';
+  expiresIn: number;
+}
+
+export interface PublicAuthResponse extends PublicAuthTokens {
+  user: PublicUser;
+}
+
+export function isProductionCookieEnv(): boolean {
+  return (
+    process.env.NODE_ENV === 'production' || Boolean(process.env.RENDER)
+  );
+}
+
+export function getRefreshCookieOptions(
+  isProd = isProductionCookieEnv(),
+): CookieOptions {
+  return {
+    httpOnly: true,
+    secure: isProd,
+    sameSite: isProd ? 'none' : 'lax',
+    path: '/auth',
+    maxAge: REFRESH_TOKEN_TTL_SECONDS * 1000,
+  };
+}
+
+export function getClearRefreshCookieOptions(
+  isProd = isProductionCookieEnv(),
+): CookieOptions {
+  return {
+    httpOnly: true,
+    secure: isProd,
+    sameSite: isProd ? 'none' : 'lax',
+    path: '/auth',
+  };
+}

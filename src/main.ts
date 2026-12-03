@@ -1,6 +1,7 @@
 import { ValidationPipe } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
-import { AppModule, ObserveInstrument } from './app.module.js';
+import cookieParser from 'cookie-parser';
+import { AppModule } from './app.module.js';
 
 const DEFAULT_CORS_ORIGINS = [
   'http://localhost:5173',
@@ -10,9 +11,9 @@ const DEFAULT_CORS_ORIGINS = [
 ];
 
 async function bootstrap() {
-  const app = await NestFactory.create(AppModule, {
-    instrument: ObserveInstrument,
-  });
+  const app = await NestFactory.create(AppModule);
+
+  app.use(cookieParser());
 
   const allowedOrigins = process.env.CORS_ORIGIN
     ? process.env.CORS_ORIGIN.split(',')

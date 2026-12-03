@@ -1,4 +1,5 @@
 import { Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { createHmac, randomBytes } from 'node:crypto';
 import { PrismaService } from '../prisma/prisma.service.js';
 import {
@@ -6,6 +7,12 @@ import {
   UpdateWebhookDto,
   type WebhookEventType,
 } from './dto/webhook.dto.js';
+import {
+  decryptWebhookSecret,
+  encryptWebhookSecret,
+  isEncryptedWebhookSecret,
+  parseEncryptionKey,
+} from './secret-crypto.js';
 import { assertSafeWebhookUrl, type DnsLookupFn } from './ssrf-guard.js';
 
 export interface MeetingWebhookPayloadData {
@@ -63,6 +70,7 @@ export interface WebhooksServiceOptions {
   lookupFn?: DnsLookupFn;
   retryDelaysMs?: number[];
   timeoutMs?: number;
+  encryptionKey?: string;
 }
 
 const DEFAULT_RETRY_DELAYS_MS = [500, 1500];
@@ -109,15 +117,26 @@ export class WebhooksService {
   private readonly lookupFn?: DnsLookupFn;
   private readonly retryDelaysMs: number[];
   private readonly timeoutMs: number;
+  private readonly encryptionKey: Buffer;
 
   constructor(
     private readonly prisma: PrismaService,
+    @Optional() config?: ConfigService,
     @Optional() options?: WebhooksServiceOptions,
   ) {
     this.fetchFn = options?.fetchFn ?? globalThis.fetch.bind(globalThis);
     this.lookupFn = options?.lookupFn;
     this.retryDelaysMs = options?.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS;
     this.timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    const rawKey =
+      options?.encryptionKey ??
+      config?.get<string>('WEBHOOK_ENCRYPTION_KEY') ??
+      process.env.WEBHOOK_ENCRYPTION_KEY;
+    this.encryptionKey = parseEncryptionKey(rawKey);
+  }
+
+  private resolvePlainSecret(storedSecret: string): string {
+    return decryptWebhookSecret(storedSecret, this.encryptionKey);
   }
 
   private toSafeResponse(
@@ -133,12 +152,15 @@ export class WebhooksService {
       updatedAt: Date;
       deliveries?: WebhookDeliverySummary[];
     },
+    plainSecretOverride?: string,
   ): SafeWebhookEndpointResponse {
+    const plainSecret =
+      plainSecretOverride ?? this.resolvePlainSecret(endpoint.secret);
     const base: SafeWebhookEndpointResponse = {
       id: endpoint.id,
       name: endpoint.name,
       url: endpoint.url,
-      secretPreview: maskWebhookSecret(endpoint.secret),
+      secretPreview: maskWebhookSecret(plainSecret),
       events: endpoint.events,
       complianceThreshold: endpoint.complianceThreshold,
       isActive: endpoint.isActive,
@@ -159,14 +181,18 @@ export class WebhooksService {
   ): Promise<CreatedWebhookEndpointResponse> {
     const validatedUrl = await assertSafeWebhookUrl(dto.url, this.lookupFn);
     const uniqueEvents = Array.from(new Set(dto.events));
-    const secret = generateWebhookSecret();
+    const plainSecret = generateWebhookSecret();
+    const encryptedSecret = encryptWebhookSecret(
+      plainSecret,
+      this.encryptionKey,
+    );
 
     const created = await this.prisma.webhookEndpoint.create({
       data: {
         userId,
         name: dto.name.trim(),
         url: validatedUrl.toString(),
-        secret,
+        secret: encryptedSecret,
         events: uniqueEvents,
         complianceThreshold: dto.complianceThreshold ?? 70,
         isActive: dto.isActive ?? true,
@@ -178,8 +204,8 @@ export class WebhooksService {
     );
 
     return {
-      ...this.toSafeResponse(created),
-      secret,
+      ...this.toSafeResponse(created, plainSecret),
+      secret: plainSecret,
     };
   }
 
@@ -227,6 +253,11 @@ export class WebhooksService {
       validatedUrlString = validatedUrl.toString();
     }
 
+    // Migra automaticamente secrets legados em texto puro para AES-256-GCM ao atualizar
+    const upgradedSecret = isEncryptedWebhookSecret(existing.secret)
+      ? undefined
+      : encryptWebhookSecret(existing.secret, this.encryptionKey);
+
     const updated = await this.prisma.webhookEndpoint.update({
       where: { id: existing.id },
       data: {
@@ -239,6 +270,7 @@ export class WebhooksService {
           ? { complianceThreshold: dto.complianceThreshold }
           : {}),
         ...(dto.isActive !== undefined ? { isActive: dto.isActive } : {}),
+        ...(upgradedSecret !== undefined ? { secret: upgradedSecret } : {}),
       },
     });
 
@@ -363,6 +395,7 @@ export class WebhooksService {
       // Revalidação Anti-SSRF imediatamente antes do disparo (proteção contra DNS rebinding)
       await assertSafeWebhookUrl(endpoint.url, this.lookupFn);
 
+      const plainSecret = this.resolvePlainSecret(endpoint.secret);
       const rawBody = JSON.stringify(payload);
       const maxAttempts = 1 + this.retryDelaysMs.length;
 
@@ -373,7 +406,7 @@ export class WebhooksService {
 
         const unixTimestamp = Math.floor(Date.now() / 1000);
         const signature = signWebhookPayload(
-          endpoint.secret,
+          plainSecret,
           unixTimestamp,
           rawBody,
         );

@@ -98,6 +98,9 @@ describe('MeetingsService & MeetingsGateway', () => {
       .fn()
       .mockResolvedValue({ id: OWNER_ID, plan: Plan.BASIC });
     const meetingCreateMock = vi.fn().mockResolvedValue({});
+    const meetingUpdateManyMock = vi.fn().mockResolvedValue({ count: 0 });
+    const meetingDeleteManyMock = vi.fn().mockResolvedValue({ count: 1 });
+    const meetingUpdateMock = vi.fn().mockResolvedValue({});
 
     const prisma = {
       user: { findUnique: userFindUniqueMock },
@@ -105,6 +108,9 @@ describe('MeetingsService & MeetingsGateway', () => {
         findMany: findManyMock,
         findFirst: findFirstMock,
         create: meetingCreateMock,
+        updateMany: meetingUpdateManyMock,
+        deleteMany: meetingDeleteManyMock,
+        update: meetingUpdateMock,
       },
       $transaction: vi.fn(
         async (cb: (client: typeof tx) => Promise<unknown>) => cb(tx),
@@ -141,6 +147,9 @@ describe('MeetingsService & MeetingsGateway', () => {
       prisma,
       userFindUniqueMock,
       meetingCreateMock,
+      meetingUpdateManyMock,
+      meetingDeleteManyMock,
+      meetingUpdateMock,
       findManyMock,
       findFirstMock,
       serverTo,
@@ -150,12 +159,23 @@ describe('MeetingsService & MeetingsGateway', () => {
     };
   };
 
-  it('lista apenas as reuniões do usuário do JWT com projeção enriquecida (score, categoria e contagem de itens)', async () => {
-    const { service, findManyMock } = createService();
-    const items = await service.findAllByUser(OWNER_ID);
+  it('lista apenas as reuniões do usuário do JWT com projeção enriquecida e paginação cursor-based', async () => {
+    const { service, findManyMock, meetingUpdateManyMock } = createService();
+    const page = await service.findAllByUser(OWNER_ID, { limit: 10 });
 
-    expect(items).toHaveLength(1);
-    expect(items[0]).toEqual({
+    expect(meetingUpdateManyMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          userId: OWNER_ID,
+          status: MeetingStatus.PENDING,
+        }),
+        data: { status: MeetingStatus.FAILED },
+      }),
+    );
+
+    expect(page.items).toHaveLength(1);
+    expect(page.nextCursor).toBeNull();
+    expect(page.items[0]).toEqual({
       id: MEETING_ID,
       title: 'Reunião iFood',
       status: MeetingStatus.COMPLETED,
@@ -166,7 +186,8 @@ describe('MeetingsService & MeetingsGateway', () => {
     });
     expect(findManyMock).toHaveBeenCalledWith({
       where: { userId: OWNER_ID },
-      orderBy: { createdAt: 'desc' },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      take: 11,
       select: {
         id: true,
         title: true,
@@ -180,6 +201,100 @@ describe('MeetingsService & MeetingsGateway', () => {
         },
       },
     });
+  });
+
+  it('paginação cursor-based retorna nextCursor quando há mais itens e respeita teto máximo de 50', async () => {
+    const { service, findManyMock } = createService();
+    findManyMock.mockResolvedValueOnce([
+      {
+        id: 'm-1',
+        title: 'Call 1',
+        status: MeetingStatus.COMPLETED,
+        createdAt: new Date('2026-12-02T10:00:00Z'),
+        complianceScore: null,
+        _count: { actionItems: 0 },
+      },
+      {
+        id: 'm-2',
+        title: 'Call 2',
+        status: MeetingStatus.COMPLETED,
+        createdAt: new Date('2026-12-01T10:00:00Z'),
+        complianceScore: null,
+        _count: { actionItems: 0 },
+      },
+    ]);
+
+    const page = await service.findAllByUser(OWNER_ID, {
+      limit: 1,
+      cursor: MEETING_ID,
+    });
+    expect(page.items).toHaveLength(1);
+    expect(page.items[0].id).toBe('m-1');
+    expect(page.nextCursor).toBe('m-1');
+    expect(findManyMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        take: 2,
+        cursor: { id: MEETING_ID },
+        skip: 1,
+      }),
+    );
+  });
+
+  it('removeById (anti-IDOR): deleta apenas reunião do dono e lança 404 para outro usuário', async () => {
+    const { service, meetingDeleteManyMock } = createService();
+
+    await expect(service.removeById(MEETING_ID, OWNER_ID)).resolves.toBeUndefined();
+    expect(meetingDeleteManyMock).toHaveBeenCalledWith({
+      where: { id: MEETING_ID, userId: OWNER_ID },
+    });
+
+    meetingDeleteManyMock.mockResolvedValueOnce({ count: 0 });
+    await expect(
+      service.removeById(MEETING_ID, OTHER_USER_ID),
+    ).rejects.toThrow(NotFoundException);
+  });
+
+  it('markStalePendingMeetings marca reuniões PENDING > 30 min como FAILED', async () => {
+    const { service, meetingUpdateManyMock } = createService();
+    meetingUpdateManyMock.mockResolvedValueOnce({ count: 3 });
+
+    const count = await service.markStalePendingMeetings();
+    expect(count).toBe(3);
+    expect(meetingUpdateManyMock).toHaveBeenCalledWith({
+      where: {
+        status: MeetingStatus.PENDING,
+        createdAt: { lt: expect.any(Date) },
+      },
+      data: { status: MeetingStatus.FAILED },
+    });
+  });
+
+  it('reprocessById rejeita reuniões COMPLETED e gera uploadUrl em fallback para FAILED', async () => {
+    const { service, findFirstMock, meetingUpdateMock } = createService();
+
+    // Reunião COMPLETED não pode ser reprocessada
+    findFirstMock.mockResolvedValueOnce({
+      id: MEETING_ID,
+      status: MeetingStatus.COMPLETED,
+      videoUrl: 's3://test-bucket/x',
+      createdAt: new Date(),
+    });
+    await expect(service.reprocessById(MEETING_ID, OWNER_ID)).rejects.toThrow(
+      BadRequestException,
+    );
+
+    // Reunião FAILED sem objeto no S3 -> fallback para reupload com Presigned URL
+    findFirstMock.mockResolvedValueOnce({
+      id: MEETING_ID,
+      status: MeetingStatus.FAILED,
+      videoUrl: 's3://test-bucket/x',
+      createdAt: new Date(Date.now() - 60 * 60 * 1000),
+    });
+    const res = await service.reprocessById(MEETING_ID, OWNER_ID);
+    expect(res.mode).toBe('reupload');
+    expect(res.status).toBe(MeetingStatus.PENDING);
+    expect(res.uploadUrl).toBe('https://signed-s3-url.example/original.mp4');
+    expect(meetingUpdateMock).toHaveBeenCalled();
   });
 
   it('retorna detalhes com Presigned URL filtrando por id + userId', async () => {
