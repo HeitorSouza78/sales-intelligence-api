@@ -44,12 +44,15 @@ export class MeetingsController {
     @Req() req: AuthenticatedRequest,
     @Query('limit') rawLimit?: string,
     @Query('cursor') cursor?: string,
+    @Query('userId') filterUserId?: string,
   ): Promise<PaginatedMeetingsResponse> {
     let parsedLimit: number | undefined;
     if (rawLimit !== undefined && rawLimit !== '') {
       const num = Number(rawLimit);
       if (!Number.isInteger(num) || num < 1) {
-        throw new BadRequestException('Parâmetro limit deve ser um inteiro positivo.');
+        throw new BadRequestException(
+          'Parâmetro limit deve ser um inteiro positivo.',
+        );
       }
       parsedLimit = num;
     }
@@ -58,9 +61,18 @@ export class MeetingsController {
       throw new BadRequestException('Parâmetro cursor inválido.');
     }
 
-    return this.meetingsService.findAllByUser(req.user.id, {
+    if (
+      filterUserId !== undefined &&
+      filterUserId !== '' &&
+      !UUID_REGEX.test(filterUserId)
+    ) {
+      throw new BadRequestException('Parâmetro userId inválido.');
+    }
+
+    return this.meetingsService.findAllForActor(req.user, {
       limit: parsedLimit,
       cursor: cursor || undefined,
+      filterUserId: filterUserId || undefined,
     });
   }
 
@@ -70,7 +82,7 @@ export class MeetingsController {
     @Req() req: AuthenticatedRequest,
     @Param('id', ParseUUIDPipe) id: string,
   ): Promise<MeetingDetailResponse> {
-    return this.meetingsService.findOneById(id, req.user.id);
+    return this.meetingsService.findOneById(id, req.user);
   }
 
   @Delete(':id')
@@ -80,7 +92,7 @@ export class MeetingsController {
     @Req() req: AuthenticatedRequest,
     @Param('id', ParseUUIDPipe) id: string,
   ): Promise<void> {
-    return this.meetingsService.removeById(id, req.user.id);
+    return this.meetingsService.removeById(id, req.user);
   }
 
   @Post(':id/reprocess')
@@ -91,7 +103,7 @@ export class MeetingsController {
     @Req() req: AuthenticatedRequest,
     @Param('id', ParseUUIDPipe) id: string,
   ): Promise<ReprocessMeetingResponse> {
-    return this.meetingsService.reprocessById(id, req.user.id);
+    return this.meetingsService.reprocessById(id, req.user);
   }
 
   @Post('upload-url')
@@ -101,7 +113,7 @@ export class MeetingsController {
     @Req() req: AuthenticatedRequest,
     @Body() dto: CreateUploadUrlDto,
   ): Promise<UploadUrlResponse> {
-    return this.meetingsService.createUploadUrl(req.user.id, dto);
+    return this.meetingsService.createUploadUrl(req.user, dto);
   }
 
   @Post('webhook/aws')

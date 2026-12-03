@@ -13,7 +13,15 @@ export type TokenType = 'access' | 'refresh';
 export interface JwtPayload {
   sub: string;
   type: TokenType;
+  orgId?: string;
+  role?: UserRole;
   jti?: string;
+}
+
+export interface PublicOrganization {
+  id: string;
+  name: string;
+  plan: Plan;
 }
 
 /**
@@ -23,20 +31,53 @@ export interface JwtPayload {
  */
 export const PUBLIC_USER_SELECT = {
   id: true,
+  organizationId: true,
   name: true,
   email: true,
   role: true,
   plan: true,
   createdAt: true,
+  organization: {
+    select: {
+      id: true,
+      name: true,
+      plan: true,
+    },
+  },
 } as const satisfies Prisma.UserSelect;
 
 export interface PublicUser {
   id: string;
+  organizationId: string;
   name: string;
   email: string;
   role: UserRole;
   plan: Plan;
   createdAt: Date;
+  organization: PublicOrganization;
+}
+
+export function normalizePublicUser(raw: {
+  id: string;
+  organizationId: string;
+  name: string;
+  email: string;
+  role: UserRole;
+  plan: Plan;
+  createdAt: Date;
+  organization: PublicOrganization;
+}): PublicUser {
+  return {
+    id: raw.id,
+    organizationId: raw.organizationId,
+    name: raw.name,
+    email: raw.email,
+    role: raw.role,
+    // Organization.plan é a fonte de verdade para tiering de IA e UI.
+    plan: raw.organization.plan,
+    createdAt: raw.createdAt,
+    organization: raw.organization,
+  };
 }
 
 export interface AuthTokens {
@@ -44,6 +85,7 @@ export interface AuthTokens {
   refreshToken: string;
   tokenType: 'Bearer';
   expiresIn: number;
+  user?: PublicUser;
 }
 
 export interface AuthResponse extends AuthTokens {
@@ -55,6 +97,7 @@ export interface PublicAuthTokens {
   accessToken: string;
   tokenType: 'Bearer';
   expiresIn: number;
+  user?: PublicUser;
 }
 
 export interface PublicAuthResponse extends PublicAuthTokens {

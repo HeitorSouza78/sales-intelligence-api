@@ -7,7 +7,7 @@ import {
   WebSocketGateway,
   WebSocketServer,
 } from '@nestjs/websockets';
-import { ActionItemType, MeetingStatus } from '@prisma/client';
+import { ActionItemType, MeetingStatus, UserRole } from '@prisma/client';
 import type { Server, Socket } from 'socket.io';
 import type { JwtPayload } from '../auth/auth.constants.js';
 import type { MeetingAnalysisType } from './dto/aws-webhook.dto.js';
@@ -29,7 +29,17 @@ export interface MeetingAnalyzedEvent {
 
 interface SocketData {
   userId: string;
+  organizationId?: string;
+  role?: UserRole;
   expiryTimer?: NodeJS.Timeout;
+}
+
+export function userRoom(userId: string): string {
+  return `user:${userId}`;
+}
+
+export function orgManagersRoom(organizationId: string): string {
+  return `org:${organizationId}:managers`;
 }
 
 const DEFAULT_WS_ORIGINS = [
@@ -39,11 +49,6 @@ const DEFAULT_WS_ORIGINS = [
   'https://sales-intelligence-web-delta.vercel.app',
 ];
 
-/**
- * Extrai o JWT do handshake. Ordem de preferência:
- * 1. `auth: { token }` do socket.io-client (não aparece em logs de URL)
- * 2. Header `Authorization: Bearer <token>`
- */
 export function extractHandshakeToken(socket: Socket): string | null {
   const authToken: unknown = socket.handshake.auth?.token;
   if (typeof authToken === 'string' && authToken.length > 0) {
@@ -68,18 +73,15 @@ export function extractHandshakeToken(socket: Socket): string | null {
   },
 })
 export class MeetingsGateway
-  implements OnGatewayInit, OnGatewayConnection, OnGatewayDisconnect {
+  implements OnGatewayInit, OnGatewayConnection, OnGatewayDisconnect
+{
   private readonly logger = new Logger(MeetingsGateway.name);
 
   @WebSocketServer()
   private readonly server: Server;
 
-  constructor(private readonly jwtService: JwtService) { }
+  constructor(private readonly jwtService: JwtService) {}
 
-  /**
-   * Middleware de handshake: valida o JWT ANTES de aceitar a conexão.
-   * Token ausente/inválido/expirado => desconexão imediata (`connect_error`).
-   */
   afterInit(server: Server): void {
     server.use((socket, next) => {
       void this.authenticate(socket)
@@ -104,8 +106,9 @@ export class MeetingsGateway
 
     const data = socket.data as SocketData;
     data.userId = payload.sub;
+    data.organizationId = payload.orgId;
+    data.role = payload.role;
 
-    // Encerra o socket automaticamente quando o Access Token expira.
     if (payload.exp) {
       const msUntilExpiry = payload.exp * 1000 - Date.now();
       data.expiryTimer = setTimeout(
@@ -116,13 +119,20 @@ export class MeetingsGateway
   }
 
   async handleConnection(client: Socket): Promise<void> {
-    const { userId } = client.data as SocketData;
+    const { userId, organizationId, role } = client.data as SocketData;
     if (!userId) {
       client.disconnect(true);
       return;
     }
-    await client.join(userId);
-    this.logger.log(`WebSocket conectado: socket=${client.id} userId=${userId}`);
+
+    await client.join(userRoom(userId));
+    if (role === UserRole.MANAGER && organizationId) {
+      await client.join(orgManagersRoom(organizationId));
+    }
+
+    this.logger.log(
+      `WebSocket conectado: socket=${client.id} userId=${userId} role=${role ?? 'unknown'}`,
+    );
   }
 
   handleDisconnect(client: Socket): void {
@@ -131,11 +141,19 @@ export class MeetingsGateway
     this.logger.log(`WebSocket desconectado: socket=${client.id}`);
   }
 
-  /** Emite o resultado da análise EXCLUSIVAMENTE para a sala do dono da reunião. */
-  emitMeetingAnalyzed(ownerUserId: string, payload: MeetingAnalyzedEvent): void {
-    this.server.to(ownerUserId).emit('meeting.analyzed', payload);
+  /**
+   * Emite o resultado da análise para o vendedor dono da reunião E para a sala
+   * de gestores da mesma organização (sem vazar dados entre organizações).
+   */
+  emitMeetingAnalyzed(
+    ownerUserId: string,
+    organizationId: string,
+    payload: MeetingAnalyzedEvent,
+  ): void {
+    const targets = [userRoom(ownerUserId), orgManagersRoom(organizationId)];
+    this.server.to(targets).emit('meeting.analyzed', payload);
     this.logger.log(
-      `Evento 'meeting.analyzed' emitido para userId=${ownerUserId} meetingId=${payload.meetingId}`,
+      `Evento 'meeting.analyzed' emitido para userId=${ownerUserId} orgId=${organizationId} meetingId=${payload.meetingId}`,
     );
   }
 }

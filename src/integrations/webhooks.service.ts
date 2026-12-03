@@ -176,6 +176,7 @@ export class WebhooksService {
   }
 
   async create(
+    organizationId: string,
     userId: string,
     dto: CreateWebhookDto,
   ): Promise<CreatedWebhookEndpointResponse> {
@@ -189,6 +190,7 @@ export class WebhooksService {
 
     const created = await this.prisma.webhookEndpoint.create({
       data: {
+        organizationId,
         userId,
         name: dto.name.trim(),
         url: validatedUrl.toString(),
@@ -200,7 +202,7 @@ export class WebhooksService {
     });
 
     this.logger.log(
-      `Webhook endpoint created: id=${created.id} userId=${userId} events=${uniqueEvents.join(',')}`,
+      `Webhook endpoint created: id=${created.id} orgId=${organizationId} userId=${userId} events=${uniqueEvents.join(',')}`,
     );
 
     return {
@@ -209,9 +211,11 @@ export class WebhooksService {
     };
   }
 
-  async findAllByUser(userId: string): Promise<SafeWebhookEndpointResponse[]> {
+  async findAllByOrganization(
+    organizationId: string,
+  ): Promise<SafeWebhookEndpointResponse[]> {
     const endpoints = await this.prisma.webhookEndpoint.findMany({
-      where: { userId },
+      where: { organizationId },
       orderBy: { createdAt: 'desc' },
       include: {
         deliveries: {
@@ -235,12 +239,12 @@ export class WebhooksService {
   }
 
   async update(
-    userId: string,
+    organizationId: string,
     id: string,
     dto: UpdateWebhookDto,
   ): Promise<SafeWebhookEndpointResponse> {
     const existing = await this.prisma.webhookEndpoint.findFirst({
-      where: { id, userId },
+      where: { id, organizationId },
     });
 
     if (!existing) {
@@ -277,9 +281,9 @@ export class WebhooksService {
     return this.toSafeResponse(updated);
   }
 
-  async remove(userId: string, id: string): Promise<void> {
+  async remove(organizationId: string, id: string): Promise<void> {
     const deleted = await this.prisma.webhookEndpoint.deleteMany({
-      where: { id, userId },
+      where: { id, organizationId },
     });
 
     if (deleted.count === 0) {
@@ -288,11 +292,11 @@ export class WebhooksService {
   }
 
   async sendTestWebhook(
-    userId: string,
+    organizationId: string,
     id: string,
   ): Promise<WebhookDeliveryResult> {
     const endpoint = await this.prisma.webhookEndpoint.findFirst({
-      where: { id, userId },
+      where: { id, organizationId },
     });
 
     if (!endpoint) {
@@ -313,13 +317,13 @@ export class WebhooksService {
   }
 
   async dispatchForMeeting(
-    ownerUserId: string,
+    organizationId: string,
     meeting: MeetingWebhookPayloadData,
   ): Promise<void> {
     try {
       const endpoints = await this.prisma.webhookEndpoint.findMany({
         where: {
-          userId: ownerUserId,
+          organizationId,
           isActive: true,
         },
       });

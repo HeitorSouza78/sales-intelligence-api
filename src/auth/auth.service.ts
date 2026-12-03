@@ -1,6 +1,7 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { hash, verify } from '@node-rs/argon2';
 import {
+  BadRequestException,
   ConflictException,
   Injectable,
   Logger,
@@ -8,13 +9,14 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
-import { Prisma } from '@prisma/client';
+import { Plan, Prisma, UserRole } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service.js';
 import {
   ACCESS_TOKEN_TTL_SECONDS,
   type AuthResponse,
   type AuthTokens,
   type JwtPayload,
+  normalizePublicUser,
   PUBLIC_USER_SELECT,
   type PublicUser,
   REFRESH_TOKEN_TTL_SECONDS,
@@ -32,6 +34,10 @@ const ARGON2_OPTIONS = {
 
 const INVALID_CREDENTIALS = 'Credenciais inválidas';
 const INVALID_SESSION = 'Sessão inválida ou expirada';
+
+export function hashInviteToken(rawToken: string): string {
+  return createHash('sha256').update(rawToken.trim()).digest('hex');
+}
 
 @Injectable()
 export class AuthService {
@@ -54,13 +60,83 @@ export class AuthService {
 
   async register(dto: RegisterDto): Promise<AuthResponse> {
     const passwordHash = await hash(dto.password, ARGON2_OPTIONS);
+    const normalizedEmail = dto.email.trim().toLowerCase();
 
     let user: PublicUser;
     try {
-      user = await this.prisma.user.create({
-        data: { name: dto.name, email: dto.email, passwordHash },
-        select: PUBLIC_USER_SELECT,
+      const created = await this.prisma.$transaction(async (tx) => {
+        if (dto.inviteToken) {
+          const tokenHash = hashInviteToken(dto.inviteToken);
+          const invite = await tx.organizationInvite.findUnique({
+            where: { tokenHash },
+            include: {
+              organization: { select: { id: true, name: true, plan: true } },
+            },
+          });
+
+          if (!invite || invite.acceptedAt !== null) {
+            throw new BadRequestException(
+              'Convite inválido ou já utilizado.',
+            );
+          }
+
+          if (invite.expiresAt.getTime() <= Date.now()) {
+            throw new BadRequestException(
+              'Este convite expirou. Solicite um novo ao gestor.',
+            );
+          }
+
+          if (invite.email.toLowerCase() !== normalizedEmail) {
+            throw new BadRequestException(
+              'O e-mail informado não corresponde ao convite recebido.',
+            );
+          }
+
+          const newUser = await tx.user.create({
+            data: {
+              name: dto.name,
+              email: normalizedEmail,
+              passwordHash,
+              organizationId: invite.organizationId,
+              role: invite.role,
+              plan: invite.organization.plan,
+            },
+            select: PUBLIC_USER_SELECT,
+          });
+
+          await tx.organizationInvite.update({
+            where: { id: invite.id },
+            data: { acceptedAt: new Date() },
+          });
+
+          return newUser;
+        }
+
+        const orgName =
+          dto.organizationName?.trim() || `Workspace de ${dto.name.trim()}`;
+
+        const org = await tx.organization.create({
+          data: {
+            name: orgName,
+            plan: Plan.BASIC,
+          },
+          select: { id: true, plan: true },
+        });
+
+        return tx.user.create({
+          data: {
+            name: dto.name,
+            email: normalizedEmail,
+            passwordHash,
+            organizationId: org.id,
+            role: UserRole.MANAGER,
+            plan: org.plan,
+          },
+          select: PUBLIC_USER_SELECT,
+        });
       });
+
+      user = normalizePublicUser(created);
     } catch (error) {
       if (
         error instanceof Prisma.PrismaClientKnownRequestError &&
@@ -71,8 +147,12 @@ export class AuthService {
       throw error;
     }
 
-    const tokens = await this.issueTokens(user.id);
-    return { user, ...tokens };
+    const tokens = await this.issueTokens(
+      user.id,
+      user.organizationId,
+      user.role,
+    );
+    return { ...tokens, user };
   }
 
   async login(dto: LoginDto): Promise<AuthResponse> {
@@ -90,9 +170,14 @@ export class AuthService {
       throw new UnauthorizedException(INVALID_CREDENTIALS);
     }
 
-    const { passwordHash: _omit, ...user } = record;
-    const tokens = await this.issueTokens(user.id);
-    return { user, ...tokens };
+    const { passwordHash: _omit, ...rawUser } = record;
+    const user = normalizePublicUser(rawUser);
+    const tokens = await this.issueTokens(
+      user.id,
+      user.organizationId,
+      user.role,
+    );
+    return { ...tokens, user };
   }
 
   /**
@@ -113,28 +198,40 @@ export class AuthService {
       throw new UnauthorizedException(INVALID_SESSION);
     }
 
-    const user = await this.prisma.user.findUnique({
+    const record = await this.prisma.user.findUnique({
       where: { id: payload.sub },
-      select: { id: true, refreshTokenHash: true },
+      select: { ...PUBLIC_USER_SELECT, refreshTokenHash: true },
     });
-    if (!user?.refreshTokenHash) {
+    if (!record?.refreshTokenHash) {
       throw new UnauthorizedException(INVALID_SESSION);
     }
 
-    const matches = await this.safeVerify(user.refreshTokenHash, refreshToken);
+    const matches = await this.safeVerify(
+      record.refreshTokenHash,
+      refreshToken,
+    );
     if (!matches) {
       this.logger.warn(
-        `Reuso de refresh token detectado para userId=${user.id}. Sessão revogada.`,
+        `Reuso de refresh token detectado para userId=${record.id}. Sessão revogada.`,
       );
       await this.prisma.user.update({
-        where: { id: user.id },
+        where: { id: record.id },
         data: { refreshTokenHash: null },
       });
       throw new UnauthorizedException(INVALID_SESSION);
     }
 
+    const { refreshTokenHash: currentHash, ...rawUser } = record;
+    const user = normalizePublicUser(rawUser);
+
     // Compare-and-swap: só rotaciona se o hash ainda for o mesmo que validamos.
-    return this.issueTokens(user.id, user.refreshTokenHash);
+    const tokens = await this.issueTokens(
+      user.id,
+      user.organizationId,
+      user.role,
+      currentHash,
+    );
+    return { ...tokens, user };
   }
 
   async logout(userId: string): Promise<void> {
@@ -152,14 +249,21 @@ export class AuthService {
     if (!user) {
       throw new UnauthorizedException(INVALID_SESSION);
     }
-    return user;
+    return normalizePublicUser(user);
   }
 
   private async issueTokens(
     userId: string,
+    organizationId: string,
+    role: UserRole,
     expectedCurrentHash?: string,
   ): Promise<AuthTokens> {
-    const accessPayload: JwtPayload = { sub: userId, type: 'access' };
+    const accessPayload: JwtPayload = {
+      sub: userId,
+      type: 'access',
+      orgId: organizationId,
+      role,
+    };
     const refreshPayload: JwtPayload = {
       sub: userId,
       type: 'refresh',
@@ -199,7 +303,10 @@ export class AuthService {
   }
 
   /** verify() lança erro com hashes malformados (ex.: usuários legados do MVP). */
-  private async safeVerify(storedHash: string, plain: string): Promise<boolean> {
+  private async safeVerify(
+    storedHash: string,
+    plain: string,
+  ): Promise<boolean> {
     try {
       return await verify(storedHash, plain);
     } catch {

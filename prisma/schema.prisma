@@ -34,38 +34,78 @@ enum ActionItemType {
 
 // ─── Models ──────────────────────────────────────────────
 
+model Organization {
+  id        String   @id @default(uuid()) @db.Uuid
+  name      String
+  plan      Plan     @default(BASIC)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  users            User[]
+  meetings         Meeting[]
+  webhookEndpoints WebhookEndpoint[]
+  invites          OrganizationInvite[]
+
+  @@map("organizations")
+}
+
+model OrganizationInvite {
+  id             String    @id @default(uuid()) @db.Uuid
+  organizationId String    @db.Uuid
+  email          String
+  role           UserRole  @default(SELLER)
+  tokenHash      String    @unique
+  invitedById    String    @db.Uuid
+  expiresAt      DateTime
+  acceptedAt     DateTime?
+  createdAt      DateTime  @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  invitedBy    User         @relation("SentOrganizationInvites", fields: [invitedById], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, email])
+  @@map("organization_invites")
+}
+
 model User {
-  id           String   @id @default(uuid()) @db.Uuid
-  name         String
-  email        String   @unique
+  id               String   @id @default(uuid()) @db.Uuid
+  organizationId   String   @db.Uuid
+  name             String
+  email            String   @unique
   passwordHash     String // hash argon2id — NUNCA retornar na API
   refreshTokenHash String? // hash argon2id do refresh token ativo (null = sessão encerrada)
   role             UserRole @default(SELLER)
-  plan             Plan     @default(BASIC) // Tiering de IA (Basic -> modelo leve, Enterprise -> modelo avançado)
+  plan             Plan     @default(BASIC) // espelho/fallback legado; fonte de verdade é Organization.plan
   createdAt        DateTime @default(now())
   updatedAt        DateTime @updatedAt
 
+  organization     Organization         @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   meetings         Meeting[]
   webhookEndpoints WebhookEndpoint[]
+  sentInvites      OrganizationInvite[] @relation("SentOrganizationInvites")
 
+  @@index([organizationId])
   @@map("users")
 }
 
 model Meeting {
-  id            String        @id @default(uuid()) @db.Uuid
-  title         String
-  scheduledAt   DateTime // data da reunião
-  videoUrl      String // URL do vídeo original no S3
-  audioUrl      String? // URL do áudio extraído (preenchido após o processamento)
-  status        MeetingStatus @default(PENDING)
-  userId        String        @db.Uuid
-  createdAt     DateTime      @default(now())
-  updatedAt     DateTime      @updatedAt
+  id             String        @id @default(uuid()) @db.Uuid
+  organizationId String        @db.Uuid
+  title          String
+  scheduledAt    DateTime // data da reunião
+  videoUrl       String // URL do vídeo original no S3
+  audioUrl       String? // URL do áudio extraído (preenchido após o processamento)
+  status         MeetingStatus @default(PENDING)
+  userId         String        @db.Uuid
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
 
+  organization    Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   user            User             @relation(fields: [userId], references: [id], onDelete: Cascade)
   complianceScore ComplianceScore?
   actionItems     ActionItem[]
 
+  @@index([organizationId, createdAt])
   @@index([userId])
   @@index([status])
   @@map("meetings")
@@ -100,19 +140,22 @@ model ActionItem {
 
 model WebhookEndpoint {
   id                  String   @id @default(uuid()) @db.Uuid
+  organizationId      String   @db.Uuid
   userId              String   @db.Uuid
   name                String
   url                 String
-  secret              String // segredo HMAC-SHA256 — NUNCA expor em GET ou logs
-  events              String[] // allowlist: MEETING_COMPLETED, LOW_COMPLIANCE_ALERT
+  secret              String
+  events              String[]
   complianceThreshold Int      @default(70)
   isActive            Boolean  @default(true)
   createdAt           DateTime @default(now())
   updatedAt           DateTime @updatedAt
 
-  user       User              @relation(fields: [userId], references: [id], onDelete: Cascade)
-  deliveries WebhookDelivery[]
+  organization Organization      @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  user         User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  deliveries   WebhookDelivery[]
 
+  @@index([organizationId, isActive])
   @@index([userId, isActive])
   @@map("webhook_endpoints")
 }

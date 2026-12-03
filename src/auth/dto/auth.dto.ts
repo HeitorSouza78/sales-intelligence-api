@@ -2,6 +2,7 @@ import { Transform } from 'class-transformer';
 import {
   IsEmail,
   IsNotEmpty,
+  IsOptional,
   IsString,
   Matches,
   MaxLength,
@@ -34,6 +35,24 @@ export class RegisterDto {
     message: 'password must contain at least one letter and one number',
   })
   password: string;
+
+  @IsOptional()
+  @IsString()
+  @MinLength(2)
+  @MaxLength(100)
+  @Transform(({ value }: { value: unknown }) =>
+    typeof value === 'string' ? value.trim() : value,
+  )
+  organizationName?: string;
+
+  @IsOptional()
+  @IsString()
+  @MinLength(16)
+  @MaxLength(256)
+  @Transform(({ value }: { value: unknown }) =>
+    typeof value === 'string' ? value.trim() : value,
+  )
+  inviteToken?: string;
 }
 
 export class LoginDto {
@@ -47,11 +66,3 @@ export class LoginDto {
   @MaxLength(128)
   password: string;
 }
-
-export class RefreshTokenDto {
-  @IsString()
-  @IsNotEmpty()
-  @MaxLength(2048)
-  refreshToken: string;
-}
-

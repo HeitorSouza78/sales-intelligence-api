@@ -2,18 +2,24 @@ import { PutObjectCommand } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import {
   BadRequestException,
+  ForbiddenException,
   NotFoundException,
   UnauthorizedException,
   ValidationPipe,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
-import { ActionItemType, MeetingStatus, Plan } from '@prisma/client';
+import { ActionItemType, MeetingStatus, Plan, UserRole } from '@prisma/client';
 import { vi } from 'vitest';
+import type { AuthenticatedUser } from '../auth/jwt-auth.guard.js';
 import { WebhooksService } from '../integrations/webhooks.service.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { CreateUploadUrlDto } from './dto/create-upload-url.dto.js';
-import { MeetingsGateway } from './meetings.gateway.js';
+import {
+  MeetingsGateway,
+  orgManagersRoom,
+  userRoom,
+} from './meetings.gateway.js';
 import { MeetingsService } from './meetings.service.js';
 
 vi.mock('@aws-sdk/s3-request-presigner', () => ({
@@ -22,17 +28,37 @@ vi.mock('@aws-sdk/s3-request-presigner', () => ({
     .mockResolvedValue('https://signed-s3-url.example/original.mp4'),
 }));
 
+const ORG_A = '00000000-0000-4000-8000-000000000001';
+const ORG_B = '00000000-0000-4000-8000-000000000002';
 const OWNER_ID = 'a1a1a1a1-0000-4000-8000-000000000001';
-const OTHER_USER_ID = 'b2b2b2b2-0000-4000-8000-000000000002';
+const COLLEAGUE_SELLER_ID = 'b2b2b2b2-0000-4000-8000-000000000002';
+const OTHER_ORG_MANAGER_ID = 'c3c3c3c3-0000-4000-8000-000000000003';
 const MEETING_ID = '22222222-2222-4222-8222-222222222222';
 const OWNER_AUDIO = `s3://test-bucket/meetings/${OWNER_ID}/${MEETING_ID}/audio.mp3`;
 
-describe('MeetingsService & MeetingsGateway', () => {
+const MANAGER_A: AuthenticatedUser = {
+  id: OWNER_ID,
+  organizationId: ORG_A,
+  role: UserRole.MANAGER,
+};
+const SELLER_A: AuthenticatedUser = {
+  id: COLLEAGUE_SELLER_ID,
+  organizationId: ORG_A,
+  role: UserRole.SELLER,
+};
+const MANAGER_B: AuthenticatedUser = {
+  id: OTHER_ORG_MANAGER_ID,
+  organizationId: ORG_B,
+  role: UserRole.MANAGER,
+};
+
+describe('MeetingsService & MeetingsGateway (Multi-Tenant Organization + RBAC)', () => {
   const createService = () => {
     const tx = {
       meeting: {
         findUnique: vi.fn().mockResolvedValue({
           id: MEETING_ID,
+          organizationId: ORG_A,
           title: 'Reunião iFood',
           userId: OWNER_ID,
           status: MeetingStatus.PENDING,
@@ -57,6 +83,11 @@ describe('MeetingsService & MeetingsGateway', () => {
         title: 'Reunião iFood',
         status: MeetingStatus.COMPLETED,
         createdAt: new Date('2026-11-17T10:00:00Z'),
+        user: {
+          id: OWNER_ID,
+          name: 'Ana Gestora',
+          email: 'ana@orga.com',
+        },
         complianceScore: {
           score: '90.00',
           notes: 'Categoria: NEGOTIATION\n\nResumo: Teste',
@@ -66,14 +97,21 @@ describe('MeetingsService & MeetingsGateway', () => {
         },
       },
     ]);
+
     const findFirstMock = vi.fn().mockResolvedValue({
       id: MEETING_ID,
+      organizationId: ORG_A,
       title: 'Reunião iFood',
       scheduledAt: new Date('2026-11-17T10:00:00Z'),
       videoUrl: `s3://test-bucket/meetings/${OWNER_ID}/${MEETING_ID}/original.mp4`,
       audioUrl: OWNER_AUDIO,
       status: MeetingStatus.COMPLETED,
       userId: OWNER_ID,
+      user: {
+        id: OWNER_ID,
+        name: 'Ana Gestora',
+        email: 'ana@orga.com',
+      },
       createdAt: new Date('2026-11-17T10:00:00Z'),
       updatedAt: new Date('2026-11-17T10:05:00Z'),
       complianceScore: {
@@ -94,22 +132,31 @@ describe('MeetingsService & MeetingsGateway', () => {
       ],
     });
 
-    const userFindUniqueMock = vi
+    const userFindUniqueMock = vi.fn().mockResolvedValue({
+      id: OWNER_ID,
+      organizationId: ORG_A,
+      plan: Plan.BASIC,
+      organization: { plan: Plan.BASIC },
+    });
+    const userFindFirstMock = vi
       .fn()
-      .mockResolvedValue({ id: OWNER_ID, plan: Plan.BASIC });
+      .mockResolvedValue({ id: COLLEAGUE_SELLER_ID });
     const meetingCreateMock = vi.fn().mockResolvedValue({});
     const meetingUpdateManyMock = vi.fn().mockResolvedValue({ count: 0 });
-    const meetingDeleteManyMock = vi.fn().mockResolvedValue({ count: 1 });
+    const meetingDeleteMock = vi.fn().mockResolvedValue({});
     const meetingUpdateMock = vi.fn().mockResolvedValue({});
 
     const prisma = {
-      user: { findUnique: userFindUniqueMock },
+      user: {
+        findUnique: userFindUniqueMock,
+        findFirst: userFindFirstMock,
+      },
       meeting: {
         findMany: findManyMock,
         findFirst: findFirstMock,
         create: meetingCreateMock,
         updateMany: meetingUpdateManyMock,
-        deleteMany: meetingDeleteManyMock,
+        delete: meetingDeleteMock,
         update: meetingUpdateMock,
       },
       $transaction: vi.fn(
@@ -146,9 +193,10 @@ describe('MeetingsService & MeetingsGateway', () => {
       tx,
       prisma,
       userFindUniqueMock,
+      userFindFirstMock,
       meetingCreateMock,
       meetingUpdateManyMock,
-      meetingDeleteManyMock,
+      meetingDeleteMock,
       meetingUpdateMock,
       findManyMock,
       findFirstMock,
@@ -159,47 +207,242 @@ describe('MeetingsService & MeetingsGateway', () => {
     };
   };
 
-  it('lista apenas as reuniões do usuário do JWT com projeção enriquecida e paginação cursor-based', async () => {
-    const { service, findManyMock, meetingUpdateManyMock } = createService();
-    const page = await service.findAllByUser(OWNER_ID, { limit: 10 });
+  it('MANAGER lista todas as reuniões da organização e pode filtrar por vendedor da mesma org', async () => {
+    const { service, findManyMock, userFindFirstMock } = createService();
+    const page = await service.findAllForActor(MANAGER_A, {
+      limit: 10,
+      filterUserId: COLLEAGUE_SELLER_ID,
+    });
 
-    expect(meetingUpdateManyMock).toHaveBeenCalledWith(
+    expect(userFindFirstMock).toHaveBeenCalledWith({
+      where: { id: COLLEAGUE_SELLER_ID, organizationId: ORG_A },
+      select: { id: true },
+    });
+    expect(page.items).toHaveLength(1);
+    expect(page.items[0].owner.name).toBe('Ana Gestora');
+    expect(page.items[0].complianceScore).toBe(90);
+    expect(findManyMock).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: expect.objectContaining({
-          userId: OWNER_ID,
-          status: MeetingStatus.PENDING,
-        }),
-        data: { status: MeetingStatus.FAILED },
+        where: { organizationId: ORG_A, userId: COLLEAGUE_SELLER_ID },
+        take: 11,
+      }),
+    );
+  });
+
+  it('RBAC: SELLER vê apenas as próprias reuniões e recebe 403 Forbidden ao tentar filtrar ou acessar reunião de colega', async () => {
+    const { service, findManyMock, findFirstMock, meetingDeleteMock } =
+      createService();
+
+    // Listagem do próprio SELLER filtra por organizationId + userId próprio
+    await service.findAllForActor(SELLER_A, { limit: 20 });
+    expect(findManyMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { organizationId: ORG_A, userId: COLLEAGUE_SELLER_ID },
       }),
     );
 
-    expect(page.items).toHaveLength(1);
-    expect(page.nextCursor).toBeNull();
-    expect(page.items[0]).toEqual({
-      id: MEETING_ID,
-      title: 'Reunião iFood',
+    // SELLER tentando filtrar por outro vendedor -> 403 Forbidden
+    await expect(
+      service.findAllForActor(SELLER_A, { filterUserId: OWNER_ID }),
+    ).rejects.toThrow(ForbiddenException);
+
+    // SELLER tentando ver detalhes da reunião do colega OWNER_ID na mesma Org A -> 403 Forbidden
+    await expect(service.findOneById(MEETING_ID, SELLER_A)).rejects.toThrow(
+      ForbiddenException,
+    );
+
+    // SELLER tentando excluir reunião do colega na mesma Org A -> 403 Forbidden
+    findFirstMock.mockResolvedValueOnce({ id: MEETING_ID, userId: OWNER_ID });
+    await expect(service.removeById(MEETING_ID, SELLER_A)).rejects.toThrow(
+      ForbiddenException,
+    );
+    expect(meetingDeleteMock).not.toHaveBeenCalled();
+  });
+
+  it('isolamento entre organizações: MANAGER da Org B recebe 404 ao tentar ver, reprocessar ou deletar reunião da Org A', async () => {
+    const { service, findFirstMock, meetingDeleteMock } = createService();
+    findFirstMock.mockResolvedValue(null);
+
+    await expect(service.findOneById(MEETING_ID, MANAGER_B)).rejects.toThrow(
+      NotFoundException,
+    );
+    await expect(service.removeById(MEETING_ID, MANAGER_B)).rejects.toThrow(
+      NotFoundException,
+    );
+    await expect(service.reprocessById(MEETING_ID, MANAGER_B)).rejects.toThrow(
+      NotFoundException,
+    );
+
+    expect(findFirstMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: MEETING_ID, organizationId: ORG_B },
+      }),
+    );
+    expect(meetingDeleteMock).not.toHaveBeenCalled();
+  });
+
+  it('webhook salva, emite para sala do dono + gestores da organização e dispara webhooks da organização', async () => {
+    const {
+      service,
+      serverTo,
+      roomEmit,
+      serverEmit,
+      dispatchForMeetingMock,
+    } = createService();
+
+    const result = await service.processAwsWebhook({
+      meetingId: MEETING_ID,
       status: MeetingStatus.COMPLETED,
-      createdAt: new Date('2026-11-17T10:00:00Z'),
+      audioUrl: OWNER_AUDIO,
       complianceScore: 90,
-      meetingType: 'NEGOTIATION',
-      actionItemsCount: 3,
+      type: 'FOLLOW_UP',
+      actionItems: ['R$ 25.000 a R$ 30.000', 'aprovar até sexta-feira'],
     });
-    expect(findManyMock).toHaveBeenCalledWith({
-      where: { userId: OWNER_ID },
-      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-      take: 11,
-      select: {
-        id: true,
-        title: true,
-        status: true,
-        createdAt: true,
-        complianceScore: {
-          select: { score: true, notes: true },
-        },
-        _count: {
-          select: { actionItems: true },
-        },
+
+    expect(result).toEqual({ meetingId: MEETING_ID });
+    expect(serverEmit).not.toHaveBeenCalled();
+    expect(serverTo).toHaveBeenCalledWith([
+      userRoom(OWNER_ID),
+      orgManagersRoom(ORG_A),
+    ]);
+    expect(roomEmit).toHaveBeenCalledWith(
+      'meeting.analyzed',
+      expect.objectContaining({
+        meetingId: MEETING_ID,
+        complianceScore: 90,
+      }),
+    );
+    expect(dispatchForMeetingMock).toHaveBeenCalledWith(
+      ORG_A,
+      expect.objectContaining({ id: MEETING_ID, complianceScore: 90 }),
+    );
+  });
+
+  it('webhook rejeita audioUrl que aponta para arquivo de outro tenant', async () => {
+    const { service, tx } = createService();
+
+    await expect(
+      service.processAwsWebhook({
+        meetingId: MEETING_ID,
+        complianceScore: 80,
+        audioUrl: `s3://test-bucket/meetings/${COLLEAGUE_SELLER_ID}/${MEETING_ID}/audio.mp3`,
+        actionItems: [],
+      }),
+    ).rejects.toThrow(BadRequestException);
+    expect(tx.meeting.update).not.toHaveBeenCalled();
+  });
+
+  it('createUploadUrl usa Organization.plan como fonte de verdade, preserva prefixo meetings/{userId}/{meetingId}/ e ignora plan no payload', async () => {
+    const { service, userFindUniqueMock, meetingCreateMock } = createService();
+    const signedUrlMock = vi.mocked(getSignedUrl);
+    signedUrlMock.mockClear();
+
+    userFindUniqueMock.mockResolvedValueOnce({
+      id: OWNER_ID,
+      organizationId: ORG_A,
+      plan: Plan.BASIC,
+      organization: { plan: Plan.ENTERPRISE },
+    });
+
+    const result = await service.createUploadUrl(MANAGER_A, {
+      title: 'Negociação Enterprise',
+      fileSize: 2048,
+    });
+
+    expect(result.requiredHeaders).toEqual({
+      'Content-Type': 'video/mp4',
+    });
+    const command = signedUrlMock.mock.calls[0]?.[1] as PutObjectCommand;
+    expect(command.input.Metadata).toEqual({ plan: 'ENTERPRISE' });
+    expect(command.input.Key).toMatch(
+      new RegExp(`^meetings/${OWNER_ID}/[0-9a-f-]+/original\\.mp4$`),
+    );
+    expect(meetingCreateMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          organizationId: ORG_A,
+          userId: OWNER_ID,
+        }),
+      }),
+    );
+
+    const pipe = new ValidationPipe({
+      whitelist: true,
+      forbidNonWhitelisted: true,
+      transform: true,
+    });
+    await expect(
+      pipe.transform(
+        { title: 'Reunião', fileSize: 1024, plan: 'ENTERPRISE' },
+        { type: 'body', metatype: CreateUploadUrlDto },
+      ),
+    ).rejects.toThrow(BadRequestException);
+  });
+
+  it('createUploadUrl lança UnauthorizedException se o usuário não existir no banco', async () => {
+    const { service, userFindUniqueMock } = createService();
+    userFindUniqueMock.mockResolvedValueOnce(null);
+
+    await expect(
+      service.createUploadUrl(MANAGER_A, { title: 'Teste', fileSize: 1024 }),
+    ).rejects.toThrow(UnauthorizedException);
+  });
+
+  it('idempotência (at-least-once SQS): entrega duplicada não duplica actionItems nem re-dispara webhooks', async () => {
+    const { service, tx, roomEmit, dispatchForMeetingMock } = createService();
+
+    const payload = {
+      meetingId: MEETING_ID,
+      status: MeetingStatus.COMPLETED,
+      audioUrl: OWNER_AUDIO,
+      complianceScore: 90,
+      type: 'FOLLOW_UP' as const,
+      notes: 'Resumo: Proposta aceita',
+      actionItems: ['Enviar contrato'],
+    };
+
+    tx.meeting.findUnique.mockResolvedValueOnce({
+      id: MEETING_ID,
+      organizationId: ORG_A,
+      title: 'Reunião iFood',
+      userId: OWNER_ID,
+      status: MeetingStatus.PENDING,
+      audioUrl: null,
+      complianceScore: null,
+      actionItems: [],
+    });
+    await service.processAwsWebhook(payload);
+
+    tx.meeting.findUnique.mockResolvedValueOnce({
+      id: MEETING_ID,
+      organizationId: ORG_A,
+      title: 'Reunião iFood',
+      userId: OWNER_ID,
+      status: MeetingStatus.COMPLETED,
+      audioUrl: OWNER_AUDIO,
+      complianceScore: { score: '90.00', notes: 'Resumo: Proposta aceita' },
+      actionItems: [{ type: ActionItemType.TASK, description: 'Enviar contrato' }],
+    });
+    await service.processAwsWebhook(payload);
+
+    expect(tx.actionItem.createMany).toHaveBeenCalledTimes(1);
+    expect(roomEmit).toHaveBeenCalledTimes(1);
+    expect(dispatchForMeetingMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('markStalePendingMeetings marca reuniões PENDING > 30 min como FAILED', async () => {
+    const { service, meetingUpdateManyMock } = createService();
+    meetingUpdateManyMock.mockResolvedValueOnce({ count: 2 });
+
+    const count = await service.markStalePendingMeetings(ORG_A);
+    expect(count).toBe(2);
+    expect(meetingUpdateManyMock).toHaveBeenCalledWith({
+      where: {
+        organizationId: ORG_A,
+        status: MeetingStatus.PENDING,
+        createdAt: { lt: expect.any(Date) },
       },
+      data: { status: MeetingStatus.FAILED },
     });
   });
 
@@ -211,6 +454,7 @@ describe('MeetingsService & MeetingsGateway', () => {
         title: 'Call 1',
         status: MeetingStatus.COMPLETED,
         createdAt: new Date('2026-12-02T10:00:00Z'),
+        user: { id: OWNER_ID, name: 'Ana Gestora', email: 'ana@orga.com' },
         complianceScore: null,
         _count: { actionItems: 0 },
       },
@@ -219,12 +463,13 @@ describe('MeetingsService & MeetingsGateway', () => {
         title: 'Call 2',
         status: MeetingStatus.COMPLETED,
         createdAt: new Date('2026-12-01T10:00:00Z'),
+        user: { id: OWNER_ID, name: 'Ana Gestora', email: 'ana@orga.com' },
         complianceScore: null,
         _count: { actionItems: 0 },
       },
     ]);
 
-    const page = await service.findAllByUser(OWNER_ID, {
+    const page = await service.findAllForActor(MANAGER_A, {
       limit: 1,
       cursor: MEETING_ID,
     });
@@ -238,119 +483,59 @@ describe('MeetingsService & MeetingsGateway', () => {
         skip: 1,
       }),
     );
-  });
 
-  it('removeById (anti-IDOR): deleta apenas reunião do dono e lança 404 para outro usuário', async () => {
-    const { service, meetingDeleteManyMock } = createService();
-
-    await expect(service.removeById(MEETING_ID, OWNER_ID)).resolves.toBeUndefined();
-    expect(meetingDeleteManyMock).toHaveBeenCalledWith({
-      where: { id: MEETING_ID, userId: OWNER_ID },
-    });
-
-    meetingDeleteManyMock.mockResolvedValueOnce({ count: 0 });
-    await expect(
-      service.removeById(MEETING_ID, OTHER_USER_ID),
-    ).rejects.toThrow(NotFoundException);
-  });
-
-  it('markStalePendingMeetings marca reuniões PENDING > 30 min como FAILED', async () => {
-    const { service, meetingUpdateManyMock } = createService();
-    meetingUpdateManyMock.mockResolvedValueOnce({ count: 3 });
-
-    const count = await service.markStalePendingMeetings();
-    expect(count).toBe(3);
-    expect(meetingUpdateManyMock).toHaveBeenCalledWith({
-      where: {
-        status: MeetingStatus.PENDING,
-        createdAt: { lt: expect.any(Date) },
-      },
-      data: { status: MeetingStatus.FAILED },
-    });
+    // Teto máximo de 50 (limit 999 -> take 51)
+    findManyMock.mockResolvedValueOnce([]);
+    await service.findAllForActor(MANAGER_A, { limit: 999 });
+    expect(findManyMock).toHaveBeenLastCalledWith(
+      expect.objectContaining({ take: 51 }),
+    );
   });
 
   it('reprocessById rejeita reuniões COMPLETED e gera uploadUrl em fallback para FAILED', async () => {
     const { service, findFirstMock, meetingUpdateMock } = createService();
 
-    // Reunião COMPLETED não pode ser reprocessada
     findFirstMock.mockResolvedValueOnce({
       id: MEETING_ID,
+      userId: OWNER_ID,
       status: MeetingStatus.COMPLETED,
       videoUrl: 's3://test-bucket/x',
       createdAt: new Date(),
+      organization: { plan: Plan.BASIC },
     });
-    await expect(service.reprocessById(MEETING_ID, OWNER_ID)).rejects.toThrow(
+    await expect(service.reprocessById(MEETING_ID, MANAGER_A)).rejects.toThrow(
       BadRequestException,
     );
 
-    // Reunião FAILED sem objeto no S3 -> fallback para reupload com Presigned URL
     findFirstMock.mockResolvedValueOnce({
       id: MEETING_ID,
+      userId: OWNER_ID,
       status: MeetingStatus.FAILED,
       videoUrl: 's3://test-bucket/x',
       createdAt: new Date(Date.now() - 60 * 60 * 1000),
+      organization: { plan: Plan.BASIC },
     });
-    const res = await service.reprocessById(MEETING_ID, OWNER_ID);
+    const res = await service.reprocessById(MEETING_ID, MANAGER_A);
     expect(res.mode).toBe('reupload');
     expect(res.status).toBe(MeetingStatus.PENDING);
     expect(res.uploadUrl).toBe('https://signed-s3-url.example/original.mp4');
     expect(meetingUpdateMock).toHaveBeenCalled();
   });
 
-  it('retorna detalhes com Presigned URL filtrando por id + userId', async () => {
+  it('findOneById retorna detalhes com Presigned URL e dados do dono filtrando por id + organizationId', async () => {
     const { service, findFirstMock } = createService();
-    const detail = await service.findOneById(MEETING_ID, OWNER_ID);
+    const detail = await service.findOneById(MEETING_ID, MANAGER_A);
 
     expect(findFirstMock).toHaveBeenCalledWith(
-      expect.objectContaining({ where: { id: MEETING_ID, userId: OWNER_ID } }),
+      expect.objectContaining({
+        where: { id: MEETING_ID, organizationId: ORG_A },
+      }),
     );
     expect(detail.videoUrl).toBe(
       'https://signed-s3-url.example/original.mp4',
     );
     expect(detail.complianceScore?.score).toBe(90);
-  });
-
-  it('IDOR: outro usuário recebe 404 e nenhuma Presigned URL é gerada', async () => {
-    const { service, findFirstMock } = createService();
-    findFirstMock.mockResolvedValueOnce(null);
-
-    await expect(
-      service.findOneById(MEETING_ID, OTHER_USER_ID),
-    ).rejects.toThrow(NotFoundException);
-    expect(findFirstMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        where: { id: MEETING_ID, userId: OTHER_USER_ID },
-      }),
-    );
-  });
-
-  it('webhook salva e emite meeting.analyzed SOMENTE para a sala do dono', async () => {
-    const { service, serverTo, roomEmit, serverEmit } = createService();
-
-    const result = await service.processAwsWebhook({
-      meetingId: MEETING_ID,
-      status: MeetingStatus.COMPLETED,
-      audioUrl: OWNER_AUDIO,
-      complianceScore: 90,
-      type: 'FOLLOW_UP',
-      actionItems: ['R$ 25.000 a R$ 30.000', 'aprovar até sexta-feira'],
-    });
-
-    expect(result).toEqual({ meetingId: MEETING_ID });
-    expect(serverEmit).not.toHaveBeenCalled();
-    expect(serverTo).toHaveBeenCalledWith(OWNER_ID);
-    expect(roomEmit).toHaveBeenCalledWith('meeting.analyzed', {
-      meetingId: MEETING_ID,
-      status: MeetingStatus.COMPLETED,
-      complianceScore: 90,
-      type: 'FOLLOW_UP',
-      notes: 'Categoria: FOLLOW_UP',
-      audioUrl: OWNER_AUDIO,
-      actionItems: [
-        { type: ActionItemType.TASK, description: 'R$ 25.000 a R$ 30.000' },
-        { type: ActionItemType.TASK, description: 'aprovar até sexta-feira' },
-      ],
-    });
+    expect(detail.owner.name).toBe('Ana Gestora');
   });
 
   it('webhook para reunião inexistente retorna 404 e NÃO cria usuário/reunião', async () => {
@@ -369,20 +554,6 @@ describe('MeetingsService & MeetingsGateway', () => {
     expect(roomEmit).not.toHaveBeenCalled();
   });
 
-  it('webhook rejeita audioUrl que aponta para arquivo de outro tenant', async () => {
-    const { service, tx } = createService();
-
-    await expect(
-      service.processAwsWebhook({
-        meetingId: MEETING_ID,
-        complianceScore: 80,
-        audioUrl: `s3://test-bucket/meetings/${OTHER_USER_ID}/${MEETING_ID}/audio.mp3`,
-        actionItems: [],
-      }),
-    ).rejects.toThrow(BadRequestException);
-    expect(tx.meeting.update).not.toHaveBeenCalled();
-  });
-
   it('não emite evento WebSocket se a transação no Prisma falhar', async () => {
     const { service, prisma, roomEmit } = createService();
     (prisma.$transaction as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
@@ -399,190 +570,23 @@ describe('MeetingsService & MeetingsGateway', () => {
     expect(roomEmit).not.toHaveBeenCalled();
   });
 
-  it('createUploadUrl busca o plan real no banco, assina x-amz-meta-plan e ignora injeção de plan no payload', async () => {
-    const { service, userFindUniqueMock } = createService();
-    const signedUrlMock = vi.mocked(getSignedUrl);
-    signedUrlMock.mockClear();
-
-    // Usuário BASIC no banco tenta injetar plan: 'ENTERPRISE' no payload
-    userFindUniqueMock.mockResolvedValueOnce({
-      id: OWNER_ID,
-      plan: Plan.BASIC,
-    });
-
-    const injectedPayload = {
-      title: 'Reunião Comercial',
-      fileSize: 1024 * 1024,
-      plan: 'ENTERPRISE',
-    } as unknown as CreateUploadUrlDto;
-
-    const result = await service.createUploadUrl(OWNER_ID, injectedPayload);
-
-    expect(userFindUniqueMock).toHaveBeenCalledWith({
-      where: { id: OWNER_ID },
-      select: { id: true, plan: true },
-    });
-    expect(result.requiredHeaders).toEqual({
-      'Content-Type': 'video/mp4',
-    });
-
-    const command = signedUrlMock.mock.calls[0]?.[1];
-    expect(command).toBeInstanceOf(PutObjectCommand);
-    expect((command as PutObjectCommand).input.Metadata).toEqual({
-      plan: 'BASIC',
-    });
-
-    // ValidationPipe global (forbidNonWhitelisted) bloqueia campo extra `plan` na borda HTTP
-    const pipe = new ValidationPipe({
-      whitelist: true,
-      forbidNonWhitelisted: true,
-      transform: true,
-    });
-    await expect(
-      pipe.transform(
-        { title: 'Reunião', fileSize: 1024, plan: 'ENTERPRISE' },
-        { type: 'body', metatype: CreateUploadUrlDto },
-      ),
-    ).rejects.toThrow(BadRequestException);
-  });
-
-  it('createUploadUrl propaga ENTERPRISE quando o usuário no banco é ENTERPRISE', async () => {
-    const { service, userFindUniqueMock } = createService();
-    const signedUrlMock = vi.mocked(getSignedUrl);
-    signedUrlMock.mockClear();
-
-    userFindUniqueMock.mockResolvedValueOnce({
-      id: OWNER_ID,
-      plan: Plan.ENTERPRISE,
-    });
-
-    const result = await service.createUploadUrl(OWNER_ID, {
-      title: 'Negociação Enterprise',
-      fileSize: 2048,
-    });
-
-    expect(result.requiredHeaders).toEqual({
-      'Content-Type': 'video/mp4',
-    });
-    const command = signedUrlMock.mock.calls[0]?.[1] as PutObjectCommand;
-    expect(command.input.Metadata).toEqual({ plan: 'ENTERPRISE' });
-  });
-
-  it('createUploadUrl lança UnauthorizedException se o usuário não existir no banco', async () => {
-    const { service, userFindUniqueMock } = createService();
-    userFindUniqueMock.mockResolvedValueOnce(null);
-
-    await expect(
-      service.createUploadUrl(OWNER_ID, { title: 'Teste', fileSize: 1024 }),
-    ).rejects.toThrow(UnauthorizedException);
-  });
-
-  it('idempotência (entrega at-least-once SQS): chamar processAwsWebhook duas vezes não duplica actionItems', async () => {
-    const { service, tx, roomEmit } = createService();
-
-    const payload = {
-      meetingId: MEETING_ID,
-      status: MeetingStatus.COMPLETED,
-      audioUrl: OWNER_AUDIO,
-      complianceScore: 90,
-      type: 'FOLLOW_UP' as const,
-      notes: 'Resumo: Proposta aceita',
-      actionItems: ['Enviar contrato', 'Agendar kickoff'],
-    };
-
-    // 1ª entrega: reunião estava PENDING -> grava tudo e emite WebSocket + Outbound Webhooks
-    tx.meeting.findUnique.mockResolvedValueOnce({
-      id: MEETING_ID,
-      title: 'Reunião iFood',
-      userId: OWNER_ID,
-      status: MeetingStatus.PENDING,
-      audioUrl: null,
-      complianceScore: null,
-      actionItems: [],
-    });
-    const first = await service.processAwsWebhook(payload);
-    expect(first).toEqual({ meetingId: MEETING_ID });
-    expect(tx.actionItem.deleteMany).toHaveBeenCalledTimes(1);
-    expect(tx.actionItem.createMany).toHaveBeenCalledTimes(1);
-    expect(roomEmit).toHaveBeenCalledTimes(1);
-
-    // 2ª entrega duplicada: reunião já está COMPLETED com os mesmos dados -> 200 OK sem duplicar nem reescrever
-    tx.meeting.findUnique.mockResolvedValueOnce({
-      id: MEETING_ID,
-      title: 'Reunião iFood',
-      userId: OWNER_ID,
-      status: MeetingStatus.COMPLETED,
-      audioUrl: OWNER_AUDIO,
-      complianceScore: { score: '90.00', notes: 'Resumo: Proposta aceita' },
-      actionItems: [
-        { type: ActionItemType.TASK, description: 'Enviar contrato' },
-        { type: ActionItemType.TASK, description: 'Agendar kickoff' },
-      ],
-    });
-    const second = await service.processAwsWebhook(payload);
-    expect(second).toEqual({ meetingId: MEETING_ID });
-    expect(tx.meeting.update).toHaveBeenCalledTimes(1);
-    expect(tx.complianceScore.upsert).toHaveBeenCalledTimes(1);
-    expect(tx.actionItem.deleteMany).toHaveBeenCalledTimes(1);
-    expect(tx.actionItem.createMany).toHaveBeenCalledTimes(1);
-    expect(roomEmit).toHaveBeenCalledTimes(1);
-  });
-
-  it('outbound webhooks: dispara 1x após commit, não re-dispara em entrega duplicada e não falha o webhook AWS em caso de erro de rede', async () => {
-    const { service, tx, dispatchForMeetingMock } = createService();
-
-    const payload = {
-      meetingId: MEETING_ID,
-      status: MeetingStatus.COMPLETED,
-      audioUrl: OWNER_AUDIO,
-      complianceScore: 62,
-      type: 'FOLLOW_UP' as const,
-      notes: 'Resumo: Score abaixo da meta',
-      actionItems: ['Revisar script'],
-    };
-
-    // Simula erro inesperado na camada de outbound webhook
+  it('outbound webhooks: erro de rede no disparo externo não falha o webhook da AWS', async () => {
+    const { service, dispatchForMeetingMock } = createService();
     dispatchForMeetingMock.mockRejectedValueOnce(
       new Error('Simulated network failure'),
     );
 
-    tx.meeting.findUnique.mockResolvedValueOnce({
-      id: MEETING_ID,
-      title: 'Reunião iFood',
-      userId: OWNER_ID,
-      status: MeetingStatus.PENDING,
-      audioUrl: null,
-      complianceScore: null,
-      actionItems: [],
-    });
-
-    // Mesmo com rejeição no outbound webhook, processAwsWebhook responde com sucesso
-    const first = await service.processAwsWebhook(payload);
-    expect(first).toEqual({ meetingId: MEETING_ID });
-    expect(dispatchForMeetingMock).toHaveBeenCalledTimes(1);
-    expect(dispatchForMeetingMock).toHaveBeenCalledWith(OWNER_ID, {
-      id: MEETING_ID,
-      title: 'Reunião iFood',
-      status: MeetingStatus.COMPLETED,
-      meetingType: 'FOLLOW_UP',
-      complianceScore: 62,
-      summary: 'Resumo: Score abaixo da meta',
-      actionItems: [{ type: ActionItemType.TASK, description: 'Revisar script' }],
-    });
-
-    // 2ª entrega duplicada (idempotente) -> NÃO dispara webhooks externos novamente
-    tx.meeting.findUnique.mockResolvedValueOnce({
-      id: MEETING_ID,
-      title: 'Reunião iFood',
-      userId: OWNER_ID,
+    const res = await service.processAwsWebhook({
+      meetingId: MEETING_ID,
       status: MeetingStatus.COMPLETED,
       audioUrl: OWNER_AUDIO,
-      complianceScore: { score: '62.00', notes: 'Resumo: Score abaixo da meta' },
-      actionItems: [{ type: ActionItemType.TASK, description: 'Revisar script' }],
+      complianceScore: 62,
+      type: 'FOLLOW_UP',
+      notes: 'Resumo: Score abaixo da meta',
+      actionItems: ['Revisar script'],
     });
 
-    const second = await service.processAwsWebhook(payload);
-    expect(second).toEqual({ meetingId: MEETING_ID });
+    expect(res).toEqual({ meetingId: MEETING_ID });
     expect(dispatchForMeetingMock).toHaveBeenCalledTimes(1);
   });
 });

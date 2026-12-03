@@ -13,6 +13,8 @@ import {
   WebhooksService,
 } from './webhooks.service.js';
 
+const ORG_A = '00000000-0000-4000-8000-000000000001';
+const ORG_B = '00000000-0000-4000-8000-000000000002';
 const USER_A = '11111111-1111-4111-8111-111111111111';
 const USER_B = '22222222-2222-4222-8222-222222222222';
 const WEBHOOK_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
@@ -99,7 +101,7 @@ describe('WebhooksService', () => {
       encryptionKey: TEST_ENCRYPTION_KEY_HEX,
     });
 
-    const created = await service.create(USER_A, {
+    const created = await service.create(ORG_A, USER_A, {
       name: 'Zapier CRM',
       url: 'https://hooks.zapier.com/hooks/catch/1/2/',
       events: ['MEETING_COMPLETED', 'MEETING_COMPLETED'],
@@ -120,6 +122,7 @@ describe('WebhooksService', () => {
     endpointFindMany.mockResolvedValue([
       {
         id: WEBHOOK_ID,
+        organizationId: ORG_A,
         userId: USER_A,
         name: 'Zapier CRM',
         url: 'https://hooks.zapier.com/hooks/catch/1/2/',
@@ -133,13 +136,13 @@ describe('WebhooksService', () => {
       },
     ]);
 
-    const listed = await service.findAllByUser(USER_A);
+    const listed = await service.findAllByOrganization(ORG_A);
     expect(listed).toHaveLength(1);
     expect(listed[0].secretPreview).toBe(`whsec_...${created.secret.slice(-4)}`);
     expect('secret' in listed[0]).toBe(false);
   });
 
-  it('garante isolamento multi-tenant (anti-IDOR) em update, remove e sendTestWebhook', async () => {
+  it('garante isolamento multi-tenant entre organizações (anti-IDOR) em update, remove e sendTestWebhook', async () => {
     const { prisma, endpointFindFirst, endpointDeleteMany } = makePrismaMock();
     endpointFindFirst.mockResolvedValue(null);
     endpointDeleteMany.mockResolvedValue({ count: 0 });
@@ -151,22 +154,22 @@ describe('WebhooksService', () => {
     });
 
     await expect(
-      service.update(USER_A, WEBHOOK_ID, { name: 'Alterado por invasor' }),
+      service.update(ORG_A, WEBHOOK_ID, { name: 'Alterado por outra org' }),
     ).rejects.toThrow(NotFoundException);
 
-    await expect(service.remove(USER_A, WEBHOOK_ID)).rejects.toThrow(
+    await expect(service.remove(ORG_A, WEBHOOK_ID)).rejects.toThrow(
       NotFoundException,
     );
 
-    await expect(service.sendTestWebhook(USER_A, WEBHOOK_ID)).rejects.toThrow(
+    await expect(service.sendTestWebhook(ORG_A, WEBHOOK_ID)).rejects.toThrow(
       NotFoundException,
     );
 
     expect(endpointFindFirst).toHaveBeenCalledWith({
-      where: { id: WEBHOOK_ID, userId: USER_A },
+      where: { id: WEBHOOK_ID, organizationId: ORG_A },
     });
     expect(endpointDeleteMany).toHaveBeenCalledWith({
-      where: { id: WEBHOOK_ID, userId: USER_A },
+      where: { id: WEBHOOK_ID, organizationId: ORG_A },
     });
   });
 
@@ -199,7 +202,7 @@ describe('WebhooksService', () => {
     });
 
     // Score 55 < 70 -> deve disparar MEETING_COMPLETED e LOW_COMPLIANCE_ALERT
-    await service.dispatchForMeeting(USER_B, {
+    await service.dispatchForMeeting(ORG_B, {
       id: MEETING_ID,
       title: 'Discovery Enterprise',
       status: 'COMPLETED',
@@ -230,7 +233,7 @@ describe('WebhooksService', () => {
 
     // Score 85 >= 70 -> dispara APENAS MEETING_COMPLETED
     fetchFn.mockClear();
-    await service.dispatchForMeeting(USER_B, {
+    await service.dispatchForMeeting(ORG_B, {
       id: MEETING_ID,
       title: 'Fechamento',
       status: 'COMPLETED',
@@ -274,7 +277,7 @@ describe('WebhooksService', () => {
       encryptionKey: TEST_ENCRYPTION_KEY_HEX,
     });
 
-    const resultOk = await serviceRetry.sendTestWebhook(USER_A, WEBHOOK_ID);
+    const resultOk = await serviceRetry.sendTestWebhook(ORG_A, WEBHOOK_ID);
     expect(resultOk.success).toBe(true);
     expect(resultOk.statusCode).toBe(200);
     expect(fetch5xxThenOk).toHaveBeenCalledTimes(3);
@@ -291,7 +294,7 @@ describe('WebhooksService', () => {
       encryptionKey: TEST_ENCRYPTION_KEY_HEX,
     });
 
-    const result400 = await serviceNoRetry.sendTestWebhook(USER_A, WEBHOOK_ID);
+    const result400 = await serviceNoRetry.sendTestWebhook(ORG_A, WEBHOOK_ID);
     expect(result400.success).toBe(false);
     expect(result400.statusCode).toBe(400);
     expect(fetch4xx).toHaveBeenCalledTimes(1);

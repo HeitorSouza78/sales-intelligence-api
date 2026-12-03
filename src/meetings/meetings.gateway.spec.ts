@@ -1,10 +1,16 @@
 import { JwtService } from '@nestjs/jwt';
+import { UserRole } from '@prisma/client';
 import type { Socket } from 'socket.io';
 import { vi } from 'vitest';
-import { MeetingsGateway } from './meetings.gateway.js';
+import {
+  MeetingsGateway,
+  orgManagersRoom,
+  userRoom,
+} from './meetings.gateway.js';
 
 const SECRET = 'access-secret-test-0123456789';
 const USER_ID = 'a1a1a1a1-0000-4000-8000-000000000001';
+const ORG_ID = '00000000-0000-4000-8000-000000000001';
 
 function fakeSocket(
   auth: Record<string, unknown> = {},
@@ -26,18 +32,32 @@ describe('MeetingsGateway handshake', () => {
   const jwt = new JwtService({ secret: SECRET });
   const gateway = new MeetingsGateway(jwt);
 
-  it('aceita access token válido e entra na sala privada do usuário', async () => {
-    const token = await jwt.signAsync(
-      { sub: USER_ID, type: 'access' },
+  it('aceita access token válido e entra na sala do usuário (e sala de gestores se MANAGER)', async () => {
+    const sellerToken = await jwt.signAsync(
+      { sub: USER_ID, type: 'access', orgId: ORG_ID, role: UserRole.SELLER },
       { expiresIn: 900 },
     );
-    const socket = fakeSocket({ token });
+    const sellerSocket = fakeSocket({ token: sellerToken });
 
-    await gateway.authenticate(socket);
-    await gateway.handleConnection(socket);
+    await gateway.authenticate(sellerSocket);
+    await gateway.handleConnection(sellerSocket);
 
-    expect(socket.join).toHaveBeenCalledWith(USER_ID);
-    gateway.handleDisconnect(socket);
+    expect(sellerSocket.join).toHaveBeenCalledWith(userRoom(USER_ID));
+    expect(sellerSocket.join).not.toHaveBeenCalledWith(orgManagersRoom(ORG_ID));
+    gateway.handleDisconnect(sellerSocket);
+
+    const managerToken = await jwt.signAsync(
+      { sub: USER_ID, type: 'access', orgId: ORG_ID, role: UserRole.MANAGER },
+      { expiresIn: 900 },
+    );
+    const managerSocket = fakeSocket({ token: managerToken });
+
+    await gateway.authenticate(managerSocket);
+    await gateway.handleConnection(managerSocket);
+
+    expect(managerSocket.join).toHaveBeenCalledWith(userRoom(USER_ID));
+    expect(managerSocket.join).toHaveBeenCalledWith(orgManagersRoom(ORG_ID));
+    gateway.handleDisconnect(managerSocket);
   });
 
   it('aceita header Authorization: Bearer', async () => {

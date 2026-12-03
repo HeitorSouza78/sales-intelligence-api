@@ -9,6 +9,7 @@ import {
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import {
   BadRequestException,
+  ForbiddenException,
   HttpException,
   HttpStatus,
   Injectable,
@@ -21,7 +22,13 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { ActionItemType, MeetingStatus, Prisma } from '@prisma/client';
+import {
+  ActionItemType,
+  MeetingStatus,
+  Prisma,
+  UserRole,
+} from '@prisma/client';
+import type { AuthenticatedUser } from '../auth/jwt-auth.guard.js';
 import { WebhooksService } from '../integrations/webhooks.service.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { AwsWebhookDto } from './dto/aws-webhook.dto.js';
@@ -40,6 +47,12 @@ const STALE_SWEEP_INTERVAL_MS = 10 * 60 * 1000; // 10 minutos
 const DEFAULT_PAGE_LIMIT = 20;
 const MAX_PAGE_LIMIT = 50;
 
+export interface MeetingOwnerSummary {
+  id: string;
+  name: string;
+  email: string;
+}
+
 export interface MeetingListItem {
   id: string;
   title: string;
@@ -48,6 +61,7 @@ export interface MeetingListItem {
   complianceScore: number | null;
   meetingType: string | null;
   actionItemsCount: number;
+  owner: MeetingOwnerSummary;
 }
 
 export interface PaginatedMeetingsResponse {
@@ -77,12 +91,14 @@ function extractMeetingTypeFromNotes(
 
 export interface MeetingDetailResponse {
   id: string;
+  organizationId: string;
   title: string;
   scheduledAt: Date;
   videoUrl: string;
   audioUrl: string | null;
   status: MeetingStatus;
   userId: string;
+  owner: MeetingOwnerSummary;
   createdAt: Date;
   updatedAt: Date;
   complianceScore: {
@@ -156,11 +172,11 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  async markStalePendingMeetings(userId?: string): Promise<number> {
+  async markStalePendingMeetings(organizationId?: string): Promise<number> {
     const cutoff = new Date(Date.now() - STALE_PENDING_THRESHOLD_MS);
     const result = await this.prisma.meeting.updateMany({
       where: {
-        ...(userId ? { userId } : {}),
+        ...(organizationId ? { organizationId } : {}),
         status: MeetingStatus.PENDING,
         createdAt: { lt: cutoff },
       },
@@ -176,19 +192,49 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
     return result.count;
   }
 
-  async findAllByUser(
-    userId: string,
-    options?: { limit?: number; cursor?: string },
+  async findAllForActor(
+    actor: AuthenticatedUser,
+    options?: { limit?: number; cursor?: string; filterUserId?: string },
   ): Promise<PaginatedMeetingsResponse> {
-    await this.markStalePendingMeetings(userId);
+    await this.markStalePendingMeetings(actor.organizationId);
 
     const safeLimit = Math.min(
       MAX_PAGE_LIMIT,
       Math.max(1, options?.limit ?? DEFAULT_PAGE_LIMIT),
     );
 
+    let scopedUserId: string | undefined;
+    if (actor.role === UserRole.MANAGER) {
+      if (options?.filterUserId) {
+        const targetMember = await this.prisma.user.findFirst({
+          where: {
+            id: options.filterUserId,
+            organizationId: actor.organizationId,
+          },
+          select: { id: true },
+        });
+        if (!targetMember) {
+          throw new BadRequestException(
+            'Vendedor informado não pertence a esta organização.',
+          );
+        }
+        scopedUserId = targetMember.id;
+      }
+    } else {
+      // SELLER só enxerga as próprias reuniões (mesmo que tente passar ?userId)
+      if (options?.filterUserId && options.filterUserId !== actor.id) {
+        throw new ForbiddenException(
+          'Vendedores podem listar apenas as próprias reuniões.',
+        );
+      }
+      scopedUserId = actor.id;
+    }
+
     const rows = await this.prisma.meeting.findMany({
-      where: { userId },
+      where: {
+        organizationId: actor.organizationId,
+        ...(scopedUserId ? { userId: scopedUserId } : {}),
+      },
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       take: safeLimit + 1,
       ...(options?.cursor
@@ -202,6 +248,13 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
         title: true,
         status: true,
         createdAt: true,
+        user: {
+          select: {
+            id: true,
+            name: true,
+            email: true,
+          },
+        },
         complianceScore: {
           select: {
             score: true,
@@ -227,6 +280,7 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
         row.complianceScore !== null ? Number(row.complianceScore.score) : null,
       meetingType: extractMeetingTypeFromNotes(row.complianceScore?.notes),
       actionItemsCount: row._count.actionItems,
+      owner: row.user,
     }));
 
     return {
@@ -235,31 +289,53 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
-  async removeById(id: string, userId: string): Promise<void> {
-    const deleted = await this.prisma.meeting.deleteMany({
-      where: { id, userId },
+  async removeById(id: string, actor: AuthenticatedUser): Promise<void> {
+    const meeting = await this.prisma.meeting.findFirst({
+      where: { id, organizationId: actor.organizationId },
+      select: { id: true, userId: true },
     });
-    if (deleted.count === 0) {
+
+    if (!meeting) {
       throw new NotFoundException(`Meeting ${id} not found`);
     }
+
+    if (actor.role !== UserRole.MANAGER && meeting.userId !== actor.id) {
+      throw new ForbiddenException(
+        'Você só tem permissão para excluir as próprias reuniões.',
+      );
+    }
+
+    await this.prisma.meeting.delete({
+      where: { id: meeting.id },
+    });
   }
 
   async reprocessById(
     id: string,
-    userId: string,
+    actor: AuthenticatedUser,
   ): Promise<ReprocessMeetingResponse> {
     const meeting = await this.prisma.meeting.findFirst({
-      where: { id, userId },
+      where: { id, organizationId: actor.organizationId },
       select: {
         id: true,
+        userId: true,
         status: true,
         videoUrl: true,
         createdAt: true,
+        organization: {
+          select: { plan: true },
+        },
       },
     });
 
     if (!meeting) {
       throw new NotFoundException(`Meeting ${id} not found`);
+    }
+
+    if (actor.role !== UserRole.MANAGER && meeting.userId !== actor.id) {
+      throw new ForbiddenException(
+        'Você só tem permissão para reprocessar as próprias reuniões.',
+      );
     }
 
     const isStalePending =
@@ -272,16 +348,9 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
       );
     }
 
-    const user = await this.prisma.user.findUnique({
-      where: { id: userId },
-      select: { id: true, plan: true },
-    });
-
-    if (!user) {
-      throw new UnauthorizedException('Usuário não encontrado');
-    }
-
-    const key = `meetings/${userId}/${meeting.id}/original.mp4`;
+    const plan = meeting.organization.plan;
+    // Preserva rigorosamente o prefixo S3 meetings/{ownerUserId}/{meetingId}/original.mp4
+    const key = `meetings/${meeting.userId}/${meeting.id}/original.mp4`;
 
     // Tenta re-disparar o pipeline S3 -> SQS copiando o vídeo existente sobre si mesmo.
     try {
@@ -298,7 +367,7 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
           CopySource: `${this.bucket}/${key}`,
           Key: key,
           ContentType: ALLOWED_CONTENT_TYPE,
-          Metadata: { plan: user.plan },
+          Metadata: { plan },
           MetadataDirective: 'REPLACE',
         }),
       );
@@ -322,7 +391,7 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
         Bucket: this.bucket,
         Key: key,
         ContentType: ALLOWED_CONTENT_TYPE,
-        Metadata: { plan: user.plan },
+        Metadata: { plan },
       });
 
       const uploadUrl = await getSignedUrl(this.s3, command, {
@@ -354,11 +423,14 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
 
   async findOneById(
     id: string,
-    userId: string,
+    actor: AuthenticatedUser,
   ): Promise<MeetingDetailResponse> {
     const meeting = await this.prisma.meeting.findFirst({
-      where: { id, userId },
+      where: { id, organizationId: actor.organizationId },
       include: {
+        user: {
+          select: { id: true, name: true, email: true },
+        },
         complianceScore: true,
         actionItems: {
           orderBy: { createdAt: 'asc' },
@@ -370,13 +442,28 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
       throw new NotFoundException(`Meeting ${id} not found`);
     }
 
+    if (actor.role !== UserRole.MANAGER && meeting.userId !== actor.id) {
+      throw new ForbiddenException(
+        'Você só tem permissão para visualizar as próprias reuniões.',
+      );
+    }
+
     const signedVideoUrl = await this.generateReadPresignedUrl(
       meeting.videoUrl,
     );
 
     return {
-      ...meeting,
+      id: meeting.id,
+      organizationId: meeting.organizationId,
+      title: meeting.title,
+      scheduledAt: meeting.scheduledAt,
       videoUrl: signedVideoUrl,
+      audioUrl: meeting.audioUrl,
+      status: meeting.status,
+      userId: meeting.userId,
+      owner: meeting.user,
+      createdAt: meeting.createdAt,
+      updatedAt: meeting.updatedAt,
       complianceScore: meeting.complianceScore
         ? {
           id: meeting.complianceScore.id,
@@ -450,7 +537,7 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
   }
 
   async createUploadUrl(
-    userId: string,
+    actor: AuthenticatedUser,
     dto: CreateUploadUrlDto,
   ): Promise<UploadUrlResponse> {
     // Defesa em profundidade: revalida mesmo com o ValidationPipe.
@@ -465,16 +552,22 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
     }
 
     const user = await this.prisma.user.findUnique({
-      where: { id: userId },
-      select: { id: true, plan: true },
+      where: { id: actor.id },
+      select: {
+        id: true,
+        organizationId: true,
+        plan: true,
+        organization: { select: { plan: true } },
+      },
     });
     if (!user) {
       throw new UnauthorizedException('User no longer exists');
     }
 
+    const resolvedPlan = user.organization?.plan ?? user.plan;
     const meetingId = randomUUID();
-    // A chave é gerada pelo servidor: o cliente nunca controla o path no S3.
-    const key = `meetings/${userId}/${meetingId}/original.mp4`;
+    // Preserva o prefixo S3 meetings/{userId}/{meetingId}/original.mp4 (contrato com Lambdas AWS).
+    const key = `meetings/${user.id}/${meetingId}/original.mp4`;
     // O @aws-sdk/s3-request-presigner promove Metadata.plan para a query string
     // assinada (&x-amz-meta-plan=...). Enviar x-amz-meta-plan também como header
     // HTTP faz o S3 rejeitar o PUT com 403 AccessDenied (HeadersNotSigned).
@@ -493,7 +586,7 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
           Key: key,
           ContentType: ALLOWED_CONTENT_TYPE,
           ContentLength: dto.fileSize,
-          Metadata: { plan: user.plan },
+          Metadata: { plan: resolvedPlan },
         }),
         { expiresIn: PRESIGNED_URL_TTL_SECONDS },
       );
@@ -503,15 +596,16 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
     }
 
     try {
-      // userId vem SEMPRE do JWT validado; nunca do corpo da requisição.
+      // userId e organizationId vêm SEMPRE do JWT/banco; nunca do corpo da requisição.
       await this.prisma.meeting.create({
         data: {
           id: meetingId,
+          organizationId: user.organizationId,
           title: dto.title.trim(),
           scheduledAt: new Date(),
           videoUrl: `s3://${this.bucket}/${key}`,
           status: MeetingStatus.PENDING,
-          userId,
+          userId: user.id,
         },
       });
     } catch (error) {
@@ -571,12 +665,13 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
     const targetStatus = dto.status ?? MeetingStatus.COMPLETED;
 
     try {
-      const { ownerUserId, meetingTitle, alreadyUpToDate } =
+      const { ownerUserId, organizationId, meetingTitle, alreadyUpToDate } =
         await this.prisma.$transaction(async (tx) => {
           const existing = await tx.meeting.findUnique({
             where: { id: dto.meetingId },
             select: {
               id: true,
+              organizationId: true,
               title: true,
               userId: true,
               status: true,
@@ -631,6 +726,7 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
           if (isDuplicateDelivery) {
             return {
               ownerUserId: existing.userId,
+              organizationId: existing.organizationId,
               meetingTitle: existing.title,
               alreadyUpToDate: true,
             };
@@ -669,6 +765,7 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
 
           return {
             ownerUserId: existing.userId,
+            organizationId: existing.organizationId,
             meetingTitle: existing.title,
             alreadyUpToDate: false,
           };
@@ -692,7 +789,7 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
         }),
       );
 
-      this.meetingsGateway.emitMeetingAnalyzed(ownerUserId, {
+      this.meetingsGateway.emitMeetingAnalyzed(ownerUserId, organizationId, {
         meetingId: dto.meetingId,
         status: targetStatus,
         complianceScore: resolvedScore,
@@ -702,11 +799,11 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
         ...(dto.audioUrl ? { audioUrl: dto.audioUrl } : {}),
       });
 
-      // Disparo assíncrono e não-bloqueante de Outbound Webhooks (CRM/Slack/Zapier).
+      // Disparo assíncrono e não-bloqueante de Outbound Webhooks da organização (CRM/Slack/Zapier).
       // Só ocorre após commit da transação e nunca em entregas duplicadas (idempotência).
       if (this.webhooksService && targetStatus === MeetingStatus.COMPLETED) {
         void this.webhooksService
-          .dispatchForMeeting(ownerUserId, {
+          .dispatchForMeeting(organizationId, {
             id: dto.meetingId,
             title: meetingTitle,
             status: targetStatus,

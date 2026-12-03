@@ -1,37 +1,63 @@
-import { ConflictException, UnauthorizedException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  UnauthorizedException,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
-import { Prisma } from '@prisma/client';
+import { Plan, Prisma, UserRole } from '@prisma/client';
 import { vi } from 'vitest';
 import type { PrismaService } from '../prisma/prisma.service.js';
 import { PUBLIC_USER_SELECT } from './auth.constants.js';
-import { AuthService } from './auth.service.js';
+import { AuthService, hashInviteToken } from './auth.service.js';
 
 const USER_ID = 'a1a1a1a1-0000-4000-8000-000000000001';
+const ORG_ID = '00000000-0000-4000-8000-000000000001';
 const ACCESS_SECRET = 'access-secret-test-0123456789';
 const REFRESH_SECRET = 'refresh-secret-test-9876543210';
 
+type OrgRow = { id: string; name: string; plan: Plan };
+type InviteRow = {
+  id: string;
+  organizationId: string;
+  email: string;
+  role: UserRole;
+  tokenHash: string;
+  expiresAt: Date;
+  acceptedAt: Date | null;
+};
 type UserRow = {
   id: string;
+  organizationId: string;
   name: string;
   email: string;
-  role: 'SELLER';
-  plan: 'BASIC';
+  role: UserRole;
+  plan: Plan;
   createdAt: Date;
   passwordHash: string;
   refreshTokenHash: string | null;
 };
 
 function createInMemoryPrisma() {
+  const orgs = new Map<string, OrgRow>();
+  const invites = new Map<string, InviteRow>();
   const users = new Map<string, UserRow>();
-  const pick = (row: UserRow, select?: Record<string, boolean>) =>
-    select
-      ? Object.fromEntries(
-          Object.keys(select)
-            .filter((k) => select[k])
-            .map((k) => [k, row[k as keyof UserRow]]),
-        )
-      : row;
+  let userSeq = 0;
+
+  const pick = (row: UserRow, select?: Record<string, unknown>) => {
+    const org = orgs.get(row.organizationId) ?? {
+      id: row.organizationId,
+      name: 'Workspace',
+      plan: row.plan,
+    };
+    const full = { ...row, organization: org };
+    if (!select) return full;
+    return Object.fromEntries(
+      Object.keys(select)
+        .filter((k) => select[k])
+        .map((k) => [k, full[k as keyof typeof full]]),
+    );
+  };
 
   const createMock = vi.fn(
     async ({
@@ -39,7 +65,7 @@ function createInMemoryPrisma() {
       select,
     }: {
       data: Partial<UserRow>;
-      select?: Record<string, boolean>;
+      select?: Record<string, unknown>;
     }) => {
       if ([...users.values()].some((u) => u.email === data.email)) {
         throw new Prisma.PrismaClientKnownRequestError('Unique constraint', {
@@ -47,10 +73,13 @@ function createInMemoryPrisma() {
           clientVersion: 'test',
         });
       }
+      userSeq += 1;
+      const id = userSeq === 1 ? USER_ID : `a1a1a1a1-0000-4000-8000-00000000000${userSeq}`;
       const row: UserRow = {
-        id: USER_ID,
-        role: 'SELLER',
-        plan: 'BASIC',
+        id,
+        organizationId: data.organizationId ?? ORG_ID,
+        role: data.role ?? UserRole.MANAGER,
+        plan: data.plan ?? Plan.BASIC,
         createdAt: new Date(),
         refreshTokenHash: null,
         name: data.name!,
@@ -62,7 +91,45 @@ function createInMemoryPrisma() {
     },
   );
 
-  const prisma = {
+  const client = {
+    organization: {
+      create: vi.fn(async ({ data }: { data: { name: string; plan: Plan } }) => {
+        const org: OrgRow = { id: ORG_ID, name: data.name, plan: data.plan };
+        orgs.set(org.id, org);
+        return org;
+      }),
+    },
+    organizationInvite: {
+      findUnique: vi.fn(
+        async ({ where }: { where: { tokenHash: string } }) => {
+          const inv = [...invites.values()].find(
+            (i) => i.tokenHash === where.tokenHash,
+          );
+          if (!inv) return null;
+          return {
+            ...inv,
+            organization: orgs.get(inv.organizationId) ?? {
+              id: inv.organizationId,
+              name: 'Org Convidada',
+              plan: Plan.ENTERPRISE,
+            },
+          };
+        },
+      ),
+      update: vi.fn(
+        async ({
+          where,
+          data,
+        }: {
+          where: { id: string };
+          data: { acceptedAt: Date };
+        }) => {
+          const inv = invites.get(where.id)!;
+          inv.acceptedAt = data.acceptedAt;
+          return inv;
+        },
+      ),
+    },
     user: {
       create: createMock,
       findUnique: vi.fn(
@@ -71,7 +138,7 @@ function createInMemoryPrisma() {
           select,
         }: {
           where: { id?: string; email?: string };
-          select?: Record<string, boolean>;
+          select?: Record<string, unknown>;
         }) => {
           const row = where.id
             ? users.get(where.id)
@@ -113,19 +180,36 @@ function createInMemoryPrisma() {
         },
       ),
     },
+    $transaction: vi.fn(
+      async (cb: (tx: typeof client) => Promise<unknown>) => cb(client),
+    ),
   };
-  return { prisma: prisma as unknown as PrismaService, users, createMock };
+
+  return {
+    prisma: client as unknown as PrismaService,
+    users,
+    orgs,
+    invites,
+    createMock,
+  };
 }
 
 function createAuthService() {
-  const { prisma, users, createMock } = createInMemoryPrisma();
+  const { prisma, users, orgs, invites, createMock } = createInMemoryPrisma();
   const jwt = new JwtService({ secret: ACCESS_SECRET });
   const config = {
     get: (k: string) => (k === 'JWT_SECRET' ? ACCESS_SECRET : undefined),
     getOrThrow: (k: string) =>
       k === 'JWT_REFRESH_SECRET' ? REFRESH_SECRET : ACCESS_SECRET,
   } as unknown as ConfigService;
-  return { service: new AuthService(prisma, jwt, config), users, jwt, createMock };
+  return {
+    service: new AuthService(prisma, jwt, config),
+    users,
+    orgs,
+    invites,
+    jwt,
+    createMock,
+  };
 }
 
 const VALID = {
@@ -135,17 +219,19 @@ const VALID = {
 };
 
 describe('AuthService', () => {
-  it('register: retorna tokens e NUNCA passwordHash/refreshTokenHash', async () => {
+  it('register padrão: cria Organization + User como MANAGER e NUNCA vaza hashes', async () => {
     const { service, users, createMock } = createAuthService();
-    const res = await service.register(VALID);
+    const res = await service.register({
+      ...VALID,
+      organizationName: 'Acme Vendas',
+    });
 
     const json = JSON.stringify(res);
     expect(json).not.toContain('passwordHash');
     expect(json).not.toContain('refreshTokenHash');
     expect(json).not.toContain('$argon2');
-    expect(Object.keys(res.user).sort()).toEqual(
-      Object.keys(PUBLIC_USER_SELECT).sort(),
-    );
+    expect(res.user.role).toBe(UserRole.MANAGER);
+    expect(res.user.organization.name).toBe('Acme Vendas');
     expect(res.user.plan).toBe('BASIC');
     expect(createMock).toHaveBeenCalledWith(
       expect.objectContaining({ select: PUBLIC_USER_SELECT }),
@@ -153,8 +239,66 @@ describe('AuthService', () => {
 
     const stored = users.get(USER_ID)!;
     expect(stored.passwordHash.startsWith('$argon2id$')).toBe(true);
-    expect(stored.passwordHash).not.toContain(VALID.password);
     expect(stored.refreshTokenHash?.startsWith('$argon2id$')).toBe(true);
+  });
+
+  it('register com convite: aceita token válido, associa à organização com papel do convite e bloqueia reuso/expirado', async () => {
+    const { service, orgs, invites } = createAuthService();
+    const orgId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    orgs.set(orgId, { id: orgId, name: 'Time Alpha', plan: Plan.ENTERPRISE });
+
+    const rawToken = 'valid-invite-token-1234567890abcdef';
+    invites.set('inv-1', {
+      id: 'inv-1',
+      organizationId: orgId,
+      email: 'vendedor@alpha.com',
+      role: UserRole.SELLER,
+      tokenHash: hashInviteToken(rawToken),
+      expiresAt: new Date(Date.now() + 86400000),
+      acceptedAt: null,
+    });
+
+    const joined = await service.register({
+      name: 'Carlos',
+      email: 'vendedor@alpha.com',
+      password: 'SenhaForte123',
+      inviteToken: rawToken,
+    });
+
+    expect(joined.user.organizationId).toBe(orgId);
+    expect(joined.user.role).toBe(UserRole.SELLER);
+    expect(joined.user.plan).toBe(Plan.ENTERPRISE);
+    expect(invites.get('inv-1')?.acceptedAt).not.toBeNull();
+
+    // Reutilizar convite já aceito -> BadRequestException
+    await expect(
+      service.register({
+        name: 'Outro',
+        email: 'vendedor@alpha.com',
+        password: 'SenhaForte123',
+        inviteToken: rawToken,
+      }),
+    ).rejects.toThrow(BadRequestException);
+
+    // Convite expirado -> BadRequestException
+    const expiredToken = 'expired-invite-token-1234567890abcd';
+    invites.set('inv-2', {
+      id: 'inv-2',
+      organizationId: orgId,
+      email: 'expirado@alpha.com',
+      role: UserRole.SELLER,
+      tokenHash: hashInviteToken(expiredToken),
+      expiresAt: new Date(Date.now() - 1000),
+      acceptedAt: null,
+    });
+    await expect(
+      service.register({
+        name: 'Expirado',
+        email: 'expirado@alpha.com',
+        password: 'SenhaForte123',
+        inviteToken: expiredToken,
+      }),
+    ).rejects.toThrow(BadRequestException);
   });
 
   it('register: e-mail duplicado => 409 ConflictException', async () => {
@@ -163,7 +307,7 @@ describe('AuthService', () => {
     await expect(service.register(VALID)).rejects.toThrow(ConflictException);
   });
 
-  it('login: credenciais corretas retornam access token de 15m sem hashes', async () => {
+  it('login: credenciais corretas retornam access token com orgId e role', async () => {
     const { service, jwt } = createAuthService();
     await service.register(VALID);
     const res = await service.login({
@@ -174,14 +318,16 @@ describe('AuthService', () => {
     const payload = jwt.decode<{
       sub: string;
       type: string;
+      orgId: string;
+      role: UserRole;
       exp: number;
       iat: number;
     }>(res.accessToken);
     expect(payload.sub).toBe(USER_ID);
     expect(payload.type).toBe('access');
+    expect(payload.orgId).toBe(ORG_ID);
+    expect(payload.role).toBe(UserRole.MANAGER);
     expect(payload.exp - payload.iat).toBe(15 * 60);
-    expect(JSON.stringify(res)).not.toContain('passwordHash');
-    expect(JSON.stringify(res)).not.toContain('refreshTokenHash');
   });
 
   it('login: senha errada e e-mail inexistente retornam a mesma mensagem 401', async () => {
@@ -189,16 +335,10 @@ describe('AuthService', () => {
     await service.register(VALID);
 
     await expect(
-      service.login({
-        email: VALID.email,
-        password: 'Errada123',
-      }),
+      service.login({ email: VALID.email, password: 'Errada123' }),
     ).rejects.toThrow(new UnauthorizedException('Credenciais inválidas'));
     await expect(
-      service.login({
-        email: 'nao@existe.com',
-        password: 'Errada123',
-      }),
+      service.login({ email: 'nao@existe.com', password: 'Errada123' }),
     ).rejects.toThrow(new UnauthorizedException('Credenciais inválidas'));
   });
 

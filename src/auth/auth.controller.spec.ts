@@ -9,11 +9,17 @@ import type { AuthenticatedRequest } from './jwt-auth.guard.js';
 
 const MOCK_USER = {
   id: 'a1a1a1a1-0000-4000-8000-000000000001',
+  organizationId: '00000000-0000-4000-8000-000000000001',
   name: 'Heitor',
   email: 'heitor@empresa.com',
-  role: UserRole.SELLER,
+  role: UserRole.MANAGER,
   plan: Plan.BASIC,
   createdAt: new Date('2026-12-01T10:00:00Z'),
+  organization: {
+    id: '00000000-0000-4000-8000-000000000001',
+    name: 'Workspace de Heitor',
+    plan: Plan.BASIC,
+  },
 };
 
 function makeResponseMock() {

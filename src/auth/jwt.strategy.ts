@@ -17,11 +17,19 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
   }
 
   validate(payload: JwtPayload): AuthenticatedUser {
-    // Só Access Tokens são aceitos nas rotas protegidas (refresh tokens e
-    // tokens legados sem `type` são rejeitados).
-    if (!payload?.sub || payload.type !== 'access') {
+    // Só Access Tokens com contexto organizacional (orgId + role) são aceitos.
+    if (
+      !payload?.sub ||
+      payload.type !== 'access' ||
+      !payload.orgId ||
+      !payload.role
+    ) {
       throw new UnauthorizedException('Token JWT inválido');
     }
-    return { id: payload.sub };
+    return {
+      id: payload.sub,
+      organizationId: payload.orgId,
+      role: payload.role,
+    };
   }
 }
