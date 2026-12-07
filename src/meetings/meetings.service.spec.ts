@@ -826,4 +826,68 @@ describe('MeetingsService & MeetingsGateway (Multi-Tenant Organization + RBAC)',
       service.generateFollowUpEmail(MEETING_ID, SELLER_A, {}),
     ).rejects.toThrow(ForbiddenException);
   });
+
+  it('processAwsWebhook persiste transcriptSegments, objections e timestampSeconds em actionItems e emite no WebSocket', async () => {
+    const { service, tx, roomEmit } = createService();
+    const segments = [
+      {
+        startSeconds: 0,
+        endSeconds: 18.5,
+        speaker: 'spk_0',
+        text: 'Bom dia, vamos falar sobre o orçamento do projeto.',
+      },
+    ];
+    const objections = [
+      {
+        category: 'Preço / Orçamento',
+        objection: 'O valor anual está acima do previsto.',
+        timestampSeconds: 12,
+        severity: 'HIGH' as const,
+        handlingFeedback: 'Reforçar ROI em 90 dias.',
+      },
+    ];
+
+    await service.processAwsWebhook({
+      meetingId: MEETING_ID,
+      status: MeetingStatus.COMPLETED,
+      audioUrl: OWNER_AUDIO,
+      complianceScore: 84,
+      type: 'NEGOTIATION',
+      notes: 'Resumo: Negociação de proposta',
+      actionItems: [
+        {
+          type: ActionItemType.BUDGET,
+          description: 'Enviar simulação semestral',
+          timestampSeconds: 15,
+        },
+      ],
+      transcriptSegments: segments,
+      objections,
+    });
+
+    expect(tx.meeting.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          transcriptSegments: segments,
+          objections,
+        }),
+      }),
+    );
+    expect(tx.actionItem.createMany).toHaveBeenCalledWith({
+      data: [
+        expect.objectContaining({
+          type: ActionItemType.BUDGET,
+          description: 'Enviar simulação semestral',
+          timestampSeconds: 15,
+        }),
+      ],
+    });
+    expect(roomEmit).toHaveBeenCalledWith(
+      'meeting.analyzed',
+      expect.objectContaining({
+        objections,
+        transcriptSegments: segments,
+      }),
+    );
+  });
 });

@@ -81,6 +81,27 @@ bedrock_runtime = boto3.client("bedrock-runtime", region_name=BEDROCK_REGION)
 MeetingCategory = Literal["DEMO", "NEGOTIATION", "FOLLOW_UP", "CLOSING"]
 
 
+class TranscriptSegment(TypedDict, total=False):
+    startSeconds: float
+    endSeconds: float
+    speaker: str
+    text: str
+
+
+class ObjectionItem(TypedDict, total=False):
+    category: str
+    objection: str
+    timestampSeconds: int
+    severity: Literal["LOW", "MEDIUM", "HIGH"]
+    handlingFeedback: str
+
+
+class ActionItemObject(TypedDict, total=False):
+    type: Literal["OBJECTION", "TASK", "BUDGET"]
+    description: str
+    timestampSeconds: int
+
+
 class ScorecardCriterionResult(TypedDict, total=False):
     criterionId: str
     title: str
@@ -89,6 +110,7 @@ class ScorecardCriterionResult(TypedDict, total=False):
     score: int
     evidence: str
     coachingTip: str
+    timestampSeconds: int
 
 
 class BedrockAnalysisResult(TypedDict, total=False):
@@ -96,8 +118,9 @@ class BedrockAnalysisResult(TypedDict, total=False):
     type: MeetingCategory
     summary: str
     keywords: list[str]
-    actionItems: list[str]
+    actionItems: list[str | ActionItemObject]
     scorecardResults: list[ScorecardCriterionResult]
+    objections: list[ObjectionItem]
 
 
 class WebhookPayload(TypedDict, total=False):
@@ -107,8 +130,10 @@ class WebhookPayload(TypedDict, total=False):
     complianceScore: int
     type: MeetingCategory
     notes: str
-    actionItems: list[str]
+    actionItems: list[str | ActionItemObject]
     scorecardResults: list[ScorecardCriterionResult]
+    transcriptSegments: list[TranscriptSegment]
+    objections: list[ObjectionItem]
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,8 +180,151 @@ def parse_audio_record(record: dict[str, Any]) -> SourceAudio:
 # --------------------------------------------------------------------------- #
 
 
-def transcribe_via_speech_api(source: SourceAudio) -> str:
-    """Converte o audio.mp3 do S3 para FLAC 16kHz e transcreve a fala real em pt-BR."""
+def _split_chunk_into_segments(
+    chunk_text: str,
+    chunk_start_sec: float,
+    chunk_duration_sec: float = 45.0,
+) -> list[TranscriptSegment]:
+    """Divide o texto de um bloco de áudio em segmentos legíveis de 1 a 2 frases."""
+    cleaned = " ".join(chunk_text.split()).strip()
+    if not cleaned:
+        return []
+
+    raw_sentences = [
+        s.strip() for s in re.split(r"(?<=[.!?])\s+", cleaned) if s.strip()
+    ]
+    if not raw_sentences:
+        raw_sentences = [cleaned]
+
+    # Agrupa frases curtas em blocos de até ~220 caracteres (1–2 frases)
+    grouped: list[str] = []
+    buf = ""
+    for sentence in raw_sentences:
+        if not buf:
+            buf = sentence
+        elif len(buf) + 1 + len(sentence) <= 220:
+            buf = f"{buf} {sentence}"
+        else:
+            grouped.append(buf)
+            buf = sentence
+    if buf:
+        grouped.append(buf)
+
+    total_chars = sum(len(g) for g in grouped) or 1
+    segments: list[TranscriptSegment] = []
+    cursor = chunk_start_sec
+    for text_part in grouped:
+        part_duration = max(1.0, chunk_duration_sec * (len(text_part) / total_chars))
+        end_sec = round(min(chunk_start_sec + chunk_duration_sec, cursor + part_duration), 2)
+        segments.append(
+            {
+                "startSeconds": round(cursor, 2),
+                "endSeconds": max(round(cursor + 0.5, 2), end_sec),
+                "text": text_part,
+            }
+        )
+        cursor = end_sec
+    return segments
+
+
+def _extract_transcribe_segments(payload: dict[str, Any]) -> list[TranscriptSegment]:
+    """Constrói segmentos sincronizados (1–2 frases) a partir de results.items do Amazon Transcribe."""
+    results = payload.get("results", {})
+    items = results.get("items") or []
+    if not isinstance(items, list) or not items:
+        return []
+
+    # Mapa opcional de speaker_label por start_time (quando diarização está ativa)
+    speaker_by_time: dict[str, str] = {}
+    speaker_labels = results.get("speaker_labels") or {}
+    for seg in speaker_labels.get("segments") or []:
+        label = seg.get("speaker_label")
+        for sub in seg.get("items") or []:
+            st = sub.get("start_time")
+            if st and label:
+                speaker_by_time[str(st)] = str(label)
+
+    segments: list[TranscriptSegment] = []
+    cur_tokens: list[str] = []
+    cur_start: float | None = None
+    cur_end: float = 0.0
+    cur_speaker: str | None = None
+    sentence_count = 0
+
+    def flush() -> None:
+        nonlocal cur_tokens, cur_start, cur_end, cur_speaker, sentence_count
+        if not cur_tokens or cur_start is None:
+            cur_tokens = []
+            cur_start = None
+            sentence_count = 0
+            return
+        text = "".join(cur_tokens).strip()
+        if text:
+            seg_obj: TranscriptSegment = {
+                "startSeconds": round(cur_start, 2),
+                "endSeconds": round(max(cur_end, cur_start + 0.5), 2),
+                "text": text,
+            }
+            if cur_speaker:
+                seg_obj["speaker"] = cur_speaker
+            segments.append(seg_obj)
+        cur_tokens = []
+        cur_start = None
+        sentence_count = 0
+
+    for item in items:
+        item_type = item.get("type")
+        alts = item.get("alternatives") or []
+        content = str(alts[0].get("content", "")) if alts else ""
+        if not content:
+            continue
+
+        if item_type == "punctuation":
+            cur_tokens.append(content)
+            if content in {".", "!", "?"}:
+                sentence_count += 1
+                if sentence_count >= 2 or len("".join(cur_tokens)) >= 180:
+                    flush()
+            continue
+
+        raw_start = item.get("start_time")
+        raw_end = item.get("end_time")
+        try:
+            st_val = float(raw_start) if raw_start is not None else cur_end
+            en_val = float(raw_end) if raw_end is not None else st_val + 0.3
+        except (TypeError, ValueError):
+            st_val = cur_end
+            en_val = st_val + 0.3
+
+        speaker = speaker_by_time.get(str(raw_start)) if raw_start is not None else None
+        if cur_speaker and speaker and speaker != cur_speaker and cur_tokens:
+            flush()
+        if cur_start is not None and (st_val - cur_end) >= 2.5 and cur_tokens:
+            flush()
+
+        if cur_start is None:
+            cur_start = st_val
+            cur_speaker = speaker
+        elif speaker and not cur_speaker:
+            cur_speaker = speaker
+
+        if cur_tokens:
+            cur_tokens.append(f" {content}")
+        else:
+            cur_tokens.append(content)
+        cur_end = max(cur_end, en_val)
+
+        if len("".join(cur_tokens)) >= 240:
+            flush()
+
+    flush()
+    return segments
+
+
+def _transcribe_via_speech_api_with_segments(
+    source: SourceAudio,
+) -> tuple[str, list[TranscriptSegment]]:
+    """Converte o audio.mp3 do S3 para FLAC 16kHz e transcreve a fala real com timestamps."""
     workdir = Path(tempfile.mkdtemp(prefix="stt-", dir="/tmp"))
     try:
         mp3_path = workdir / "audio.mp3"
@@ -190,8 +358,9 @@ def transcribe_via_speech_api(source: SourceAudio) -> str:
 
         chunks = sorted(workdir.glob("chunk_*.flac"))
         transcribed_parts: list[str] = []
+        segments: list[TranscriptSegment] = []
 
-        for chunk_path in chunks:
+        for chunk_idx, chunk_path in enumerate(chunks):
             flac_bytes = chunk_path.read_bytes()
             req = urllib.request.Request(
                 SPEECH_API_ENDPOINT,
@@ -202,6 +371,7 @@ def transcribe_via_speech_api(source: SourceAudio) -> str:
             with urllib.request.urlopen(req, timeout=20) as resp:
                 raw_lines = resp.read().decode("utf-8", errors="replace").splitlines()
 
+            chunk_parts: list[str] = []
             for line in raw_lines:
                 line = line.strip()
                 if not line:
@@ -210,14 +380,23 @@ def transcribe_via_speech_api(source: SourceAudio) -> str:
                 for result in data.get("result", []):
                     alternatives = result.get("alternative", [])
                     if alternatives and alternatives[0].get("transcript"):
-                        transcribed_parts.append(alternatives[0]["transcript"].strip())
+                        chunk_parts.append(alternatives[0]["transcript"].strip())
+
+            chunk_text = " ".join(chunk_parts).strip()
+            if chunk_text:
+                transcribed_parts.append(chunk_text)
+                segments.extend(
+                    _split_chunk_into_segments(chunk_text, chunk_idx * 45.0, 45.0)
+                )
 
         full_text = " ".join(transcribed_parts).strip()
         if full_text:
             logger.info(
-                "Transcrição de fala concluída (%d caracteres).", len(full_text)
+                "Transcrição de fala concluída (%d caracteres, %d segmentos).",
+                len(full_text),
+                len(segments),
             )
-            return full_text
+            return full_text, segments
 
         raise PipelineAnalysisError(
             "Não foi possível extrair fala audível do arquivo de áudio."
@@ -226,8 +405,16 @@ def transcribe_via_speech_api(source: SourceAudio) -> str:
         shutil.rmtree(workdir, ignore_errors=True)
 
 
-def transcribe_audio(source: SourceAudio) -> str:
-    """Inicia job no Amazon Transcribe (pt-BR) ou usa fallback de transcrição real de voz."""
+def transcribe_via_speech_api(source: SourceAudio) -> str:
+    """Wrapper retrocompatível que retorna apenas o texto transcrito."""
+    text, _ = _transcribe_via_speech_api_with_segments(source)
+    return text
+
+
+def transcribe_audio_with_segments(
+    source: SourceAudio,
+) -> tuple[str, list[TranscriptSegment]]:
+    """Inicia job no Amazon Transcribe (pt-BR) ou usa fallback de voz real com segmentos."""
     job_name = f"meeting-{source.meeting_id}-{uuid.uuid4().hex[:8]}"
     logger.info("Iniciando Amazon Transcribe job=%s media=%s", job_name, source.s3_uri)
 
@@ -243,7 +430,7 @@ def transcribe_audio(source: SourceAudio) -> str:
             "Amazon Transcribe bloqueado nesta conta (%s). Usando transcrição direta de voz em pt-BR.",
             exc,
         )
-        return transcribe_via_speech_api(source)
+        return _transcribe_via_speech_api_with_segments(source)
 
     deadline = time.monotonic() + TRANSCRIBE_TIMEOUT_SEC
     while time.monotonic() < deadline:
@@ -263,7 +450,12 @@ def transcribe_audio(source: SourceAudio) -> str:
                 for t in transcripts
                 if t.get("transcript")
             ).strip()
-            return text or transcribe_via_speech_api(source)
+            segments = _extract_transcribe_segments(payload)
+            if text:
+                if not segments:
+                    segments = _split_chunk_into_segments(text, 0.0, 60.0)
+                return text, segments
+            return _transcribe_via_speech_api_with_segments(source)
 
         if status == "FAILED":
             reason = job.get("FailureReason", "Motivo desconhecido")
@@ -274,9 +466,56 @@ def transcribe_audio(source: SourceAudio) -> str:
     raise PipelineAnalysisError("Timeout aguardando conclusão do Amazon Transcribe.")
 
 
+def transcribe_audio(source: SourceAudio) -> str:
+    """Wrapper retrocompatível que retorna apenas o texto transcrito."""
+    text, _ = transcribe_audio_with_segments(source)
+    return text
+
+
 # --------------------------------------------------------------------------- #
 # 3. Análise com Amazon Bedrock (Resumo Executivo, Palavras-chave e Ações)
 # --------------------------------------------------------------------------- #
+
+
+VALID_ACTION_TYPES: Final[frozenset[str]] = frozenset({"OBJECTION", "TASK", "BUDGET"})
+VALID_OBJECTION_SEVERITIES: Final[frozenset[str]] = frozenset({"LOW", "MEDIUM", "HIGH"})
+
+
+def _parse_optional_timestamp(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        sec = int(round(float(value)))
+    except (TypeError, ValueError):
+        return None
+    return sec if 0 <= sec <= 86400 else None
+
+
+def _format_mm_ss(seconds: float) -> str:
+    total = max(0, int(seconds))
+    mins, secs = divmod(total, 60)
+    return f"{mins:02d}:{secs:02d}"
+
+
+def _format_transcript_with_timestamps(
+    transcript_text: str,
+    segments: list[TranscriptSegment] | None,
+) -> str:
+    if not segments:
+        return transcript_text
+    lines: list[str] = []
+    for seg in segments:
+        start = float(seg.get("startSeconds", 0))
+        speaker = seg.get("speaker")
+        text = str(seg.get("text", "")).strip()
+        if not text:
+            continue
+        prefix = f"[{_format_mm_ss(start)}]"
+        if speaker:
+            lines.append(f"{prefix} {speaker}: {text}")
+        else:
+            lines.append(f"{prefix} {text}")
+    return "\n".join(lines) if lines else transcript_text
 
 
 def _parse_and_validate_analysis(raw_text: str) -> BedrockAnalysisResult:
@@ -333,9 +572,28 @@ def _parse_and_validate_analysis(raw_text: str) -> BedrockAnalysisResult:
     raw_items = parsed.get("actionItems", [])
     if not isinstance(raw_items, list):
         raise PipelineAnalysisError(
-            "Campo 'actionItems' deve ser uma lista de strings."
+            "Campo 'actionItems' deve ser uma lista."
         )
-    action_items = [str(item).strip() for item in raw_items if str(item).strip()]
+    action_items: list[str | ActionItemObject] = []
+    for item in raw_items:
+        if isinstance(item, str):
+            text_item = item.strip()
+            if text_item:
+                action_items.append(text_item)
+        elif isinstance(item, dict):
+            desc = str(item.get("description") or "").strip()[:2000]
+            if not desc:
+                continue
+            raw_type = str(item.get("type") or "TASK").strip().upper()
+            resolved_type = raw_type if raw_type in VALID_ACTION_TYPES else "TASK"
+            ai_obj: ActionItemObject = {
+                "type": resolved_type,  # type: ignore[typeddict-item]
+                "description": desc,
+            }
+            ts = _parse_optional_timestamp(item.get("timestampSeconds"))
+            if ts is not None:
+                ai_obj["timestampSeconds"] = ts
+            action_items.append(ai_obj)
 
     result: BedrockAnalysisResult = {
         "complianceScore": score,
@@ -344,6 +602,34 @@ def _parse_and_validate_analysis(raw_text: str) -> BedrockAnalysisResult:
         "keywords": keywords,
         "actionItems": action_items,
     }
+
+    raw_objections = parsed.get("objections")
+    if isinstance(raw_objections, list):
+        normalized_objections: list[ObjectionItem] = []
+        for entry in raw_objections[:50]:
+            if not isinstance(entry, dict):
+                continue
+            obj_text = str(entry.get("objection") or "").strip()[:1000]
+            if not obj_text:
+                continue
+            category = str(entry.get("category") or "Outro").strip()[:120] or "Outro"
+            raw_sev = str(entry.get("severity") or "MEDIUM").strip().upper()
+            severity = raw_sev if raw_sev in VALID_OBJECTION_SEVERITIES else "MEDIUM"
+            feedback = str(entry.get("handlingFeedback") or "").strip()[:1000]
+            ts = _parse_optional_timestamp(entry.get("timestampSeconds"))
+
+            obj_item: ObjectionItem = {
+                "category": category,
+                "objection": obj_text,
+                "severity": severity,  # type: ignore[typeddict-item]
+            }
+            if ts is not None:
+                obj_item["timestampSeconds"] = ts
+            if feedback:
+                obj_item["handlingFeedback"] = feedback
+            normalized_objections.append(obj_item)
+        if normalized_objections:
+            result["objections"] = normalized_objections
 
     raw_scorecard = parsed.get("scorecardResults")
     if isinstance(raw_scorecard, list) and len(raw_scorecard) > 0:
@@ -370,6 +656,7 @@ def _parse_and_validate_analysis(raw_text: str) -> BedrockAnalysisResult:
             met = bool(entry.get("met", c_score >= 60))
             evidence = str(entry.get("evidence") or "").strip()[:1000]
             coaching_tip = str(entry.get("coachingTip") or "").strip()[:1000]
+            c_ts = _parse_optional_timestamp(entry.get("timestampSeconds"))
 
             item_res: ScorecardCriterionResult = {
                 "criterionId": criterion_id,
@@ -382,6 +669,8 @@ def _parse_and_validate_analysis(raw_text: str) -> BedrockAnalysisResult:
                 item_res["evidence"] = evidence
             if coaching_tip:
                 item_res["coachingTip"] = coaching_tip
+            if c_ts is not None:
+                item_res["timestampSeconds"] = c_ts
             normalized_scorecard.append(item_res)
 
         if normalized_scorecard:
@@ -487,8 +776,9 @@ def analyze_transcript_with_bedrock(
     plan: str = DEFAULT_PLAN,
     meeting_id: str | None = None,
     playbook: dict[str, Any] | None = None,
+    segments: list[TranscriptSegment] | None = None,
 ) -> BedrockAnalysisResult:
-    """Envia a transcrição ao Amazon Bedrock via Converse API (unificada Nova/Claude)."""
+    """Envia a transcrição com marcadores [MM:SS] ao Amazon Bedrock via Converse API."""
     resolved_plan = normalize_plan(plan)
     criteria_list = (
         playbook.get("criteria")
@@ -496,17 +786,24 @@ def analyze_transcript_with_bedrock(
         else []
     )
     has_playbook = len(criteria_list) > 0
+    formatted_transcript = _format_transcript_with_timestamps(
+        transcript_text, segments
+    )
 
     system_prompt = (
         "Você é um auditor sênior de inteligência comercial e dados. "
-        "Sua função é analisar a transcrição da reunião e extrair informações fiéis ao texto.\n"
+        "Sua função é analisar a transcrição da reunião (com marcadores [MM:SS]) e extrair informações fiéis ao texto.\n"
         "REGRAS CRÍTICAS:\n"
-        "1. NUNCA invente ações genéricas de vendas.\n"
+        "1. NUNCA invente ações ou objeções genéricas.\n"
         "2. Em 'actionItems', extraia APENAS prazos, valores, orçamentos e tarefas EXPLICITAMENTE "
-        "ditos na transcrição (se não houver nenhum explícito, retorne lista vazia []).\n"
-        "3. Em 'summary', escreva um resumo executivo curto e objetivo (1 a 3 frases) do que foi tratado.\n"
-        "4. Em 'keywords', liste de 3 a 5 palavras-chave principais mencionadas na reunião.\n"
-        "5. Retorne ESTRITAMENTE um objeto JSON válido, sem markdown e sem texto adicional."
+        "ditos na transcrição, com 'timestampSeconds' (inteiro em segundos baseado no [MM:SS] correspondente).\n"
+        "3. Em 'objections', extraia apenas objeções comerciais reais levantadas pelo prospect (ou [] se não houver), "
+        "classificadas em uma categoria padronizada: 'Preço / Orçamento', 'Timing / Prioridade', 'Concorrência', "
+        "'Decisor / Aprovação', 'Segurança / Integração' ou 'Outro', com 'timestampSeconds', 'severity' (LOW/MEDIUM/HIGH) "
+        "e 'handlingFeedback' (avaliação de como o vendedor contornou ou deveria ter contornado).\n"
+        "4. Em 'summary', escreva um resumo executivo curto e objetivo (1 a 3 frases) do que foi tratado.\n"
+        "5. Em 'keywords', liste de 3 a 5 palavras-chave principais mencionadas na reunião.\n"
+        "6. Retorne ESTRITAMENTE um objeto JSON válido, sem markdown e sem texto adicional."
     )
 
     if has_playbook:
@@ -530,7 +827,8 @@ Formato obrigatório de cada item em "scorecardResults":
   "met": <true se o vendedor cumpriu o critério, false caso contrário>,
   "score": <inteiro de 0 a 100>,
   "evidence": "<trecho ou evidência concreta da transcrição que justifica a nota>",
-  "coachingTip": "<dica prática e acionável de coaching em 1 frase para o vendedor>"
+  "coachingTip": "<dica prática e acionável de coaching em 1 frase para o vendedor>",
+  "timestampSeconds": <inteiro opcional em segundos do [MM:SS] onde a evidência ocorreu>
 }}
 """
         scorecard_json_field = ',\n  "scorecardResults": [ ... ]'
@@ -538,7 +836,7 @@ Formato obrigatório de cada item em "scorecardResults":
         scorecard_prompt_block = ""
         scorecard_json_field = ""
 
-    user_prompt = f"""Analise a transcrição da reunião abaixo.
+    user_prompt = f"""Analise a transcrição da reunião abaixo (com marcadores de tempo [MM:SS]).
 {scorecard_prompt_block}
 Extraia os dados EXATAMENTE neste formato JSON:
 {{
@@ -547,20 +845,31 @@ Extraia os dados EXATAMENTE neste formato JSON:
   "summary": "<resumo executivo curto da reunião baseado apenas no que foi dito>",
   "keywords": ["<palavra-chave 1>", "<palavra-chave 2>", "<palavra-chave 3>"],
   "actionItems": [
-    "<Extraia valores exatos de orçamento se mencionados (ex: R$ 25.000 a R$ 30.000)>",
-    "<Extraia prazos exatos se mencionados (ex: aprovar até sexta-feira)>",
-    "<Extraia apenas próximos passos literais ditos no texto, sem inventar nada>"
+    {{
+      "type": "<TASK | BUDGET | OBJECTION>",
+      "description": "<orçamento, prazo ou próximo passo literal dito no texto>",
+      "timestampSeconds": <inteiro opcional em segundos>
+    }}
+  ],
+  "objections": [
+    {{
+      "category": "<Preço / Orçamento | Timing / Prioridade | Concorrência | Decisor / Aprovação | Segurança / Integração | Outro>",
+      "objection": "<descrição objetiva da objeção levantada pelo cliente>",
+      "timestampSeconds": <inteiro opcional em segundos>,
+      "severity": "<LOW | MEDIUM | HIGH>",
+      "handlingFeedback": "<como o vendedor contornou ou sugestão prática de contorno>"
+    }}
   ]{scorecard_json_field}
 }}
 
 Transcrição da reunião:
 \"\"\"
-{transcript_text}
+{formatted_transcript}
 \"\"\"
 """
 
     candidates = resolve_bedrock_model_candidates(resolved_plan)
-    max_tokens = 2048 if has_playbook else 1024
+    max_tokens = 2500 if has_playbook else 1800
 
     raw_text = ""
     used_model_id = ""
@@ -626,7 +935,11 @@ def _format_notes(summary: str, keywords: list[str]) -> str:
     return f"Resumo: {summary}\n\nPalavras-chave: {keywords_formatted}"
 
 
-def send_webhook(source: SourceAudio, analysis: BedrockAnalysisResult) -> None:
+def send_webhook(
+    source: SourceAudio,
+    analysis: BedrockAnalysisResult,
+    transcript_segments: list[TranscriptSegment] | None = None,
+) -> None:
     if not WEBHOOK_URL:
         raise PipelineAnalysisError("Variável de ambiente WEBHOOK_URL não configurada.")
     if not WEBHOOK_SECRET:
@@ -645,6 +958,10 @@ def send_webhook(source: SourceAudio, analysis: BedrockAnalysisResult) -> None:
     }
     if analysis.get("scorecardResults"):
         payload["scorecardResults"] = analysis["scorecardResults"]
+    if analysis.get("objections"):
+        payload["objections"] = analysis["objections"]
+    if transcript_segments:
+        payload["transcriptSegments"] = transcript_segments
 
     body_bytes = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
@@ -704,14 +1021,15 @@ def process_audio_record(record: dict[str, Any]) -> str:
             }
         )
     )
-    transcript_text = transcribe_audio(source)
+    transcript_text, transcript_segments = transcribe_audio_with_segments(source)
     analysis = analyze_transcript_with_bedrock(
         transcript_text,
         plan=plan,
         meeting_id=source.meeting_id,
         playbook=playbook,
+        segments=transcript_segments,
     )
-    send_webhook(source, analysis)
+    send_webhook(source, analysis, transcript_segments=transcript_segments)
     return source.meeting_id
 
 

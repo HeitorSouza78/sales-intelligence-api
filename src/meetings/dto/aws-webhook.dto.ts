@@ -25,6 +25,9 @@ export const MEETING_ANALYSIS_TYPES = [
 ] as const;
 export type MeetingAnalysisType = (typeof MEETING_ANALYSIS_TYPES)[number];
 
+export const OBJECTION_SEVERITIES = ['LOW', 'MEDIUM', 'HIGH'] as const;
+export type ObjectionSeverity = (typeof OBJECTION_SEVERITIES)[number];
+
 export class ActionItemPayloadDto {
   @IsEnum(ActionItemType)
   type: ActionItemType;
@@ -33,6 +36,61 @@ export class ActionItemPayloadDto {
   @IsNotEmpty()
   @MaxLength(2000)
   description: string;
+
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  @Max(86400)
+  timestampSeconds?: number;
+}
+
+export class TranscriptSegmentDto {
+  @IsNumber()
+  @Min(0)
+  @Max(86400)
+  startSeconds: number;
+
+  @IsNumber()
+  @Min(0)
+  @Max(86400)
+  endSeconds: number;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  speaker?: string;
+
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(4000)
+  text: string;
+}
+
+export class ObjectionItemDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(120)
+  category: string;
+
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(1000)
+  objection: string;
+
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  @Max(86400)
+  timestampSeconds?: number;
+
+  @IsOptional()
+  @IsIn(OBJECTION_SEVERITIES)
+  severity?: ObjectionSeverity;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(1000)
+  handlingFeedback?: string;
 }
 
 export class ScorecardCriterionResultDto {
@@ -68,6 +126,12 @@ export class ScorecardCriterionResultDto {
   @IsString()
   @MaxLength(1000)
   coachingTip?: string;
+
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  @Max(86400)
+  timestampSeconds?: number;
 }
 
 export class AwsWebhookDto {
@@ -119,4 +183,18 @@ export class AwsWebhookDto {
   @ValidateNested({ each: true })
   @Type(() => ScorecardCriterionResultDto)
   scorecardResults?: ScorecardCriterionResultDto[];
+
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(1000)
+  @ValidateNested({ each: true })
+  @Type(() => TranscriptSegmentDto)
+  transcriptSegments?: TranscriptSegmentDto[];
+
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(100)
+  @ValidateNested({ each: true })
+  @Type(() => ObjectionItemDto)
+  objections?: ObjectionItemDto[];
 }

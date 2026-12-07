@@ -12,12 +12,15 @@ import type { Server, Socket } from 'socket.io';
 import type { JwtPayload } from '../auth/auth.constants.js';
 import type {
   MeetingAnalysisType,
+  ObjectionItemDto,
   ScorecardCriterionResultDto,
+  TranscriptSegmentDto,
 } from './dto/aws-webhook.dto.js';
 
 export interface AnalyzedActionItemPayload {
   type: ActionItemType;
   description: string;
+  timestampSeconds?: number | null;
 }
 
 export interface MeetingAnalyzedEvent {
@@ -29,6 +32,8 @@ export interface MeetingAnalyzedEvent {
   actionItems: AnalyzedActionItemPayload[];
   audioUrl?: string;
   scorecardResults?: ScorecardCriterionResultDto[];
+  objections?: ObjectionItemDto[];
+  transcriptSegments?: TranscriptSegmentDto[];
 }
 
 interface SocketData {

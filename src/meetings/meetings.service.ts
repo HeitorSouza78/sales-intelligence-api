@@ -37,7 +37,9 @@ import { WebhooksService } from '../integrations/webhooks.service.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import {
   AwsWebhookDto,
+  type ObjectionItemDto,
   type ScorecardCriterionResultDto,
+  type TranscriptSegmentDto,
 } from './dto/aws-webhook.dto.js';
 import {
   CreateUploadUrlDto,
@@ -130,6 +132,8 @@ export interface MeetingDetailResponse {
   playbook: MeetingPlaybookSummary | null;
   scorecardResults: ScorecardCriterionResultDto[] | null;
   followUpEmail: FollowUpEmailStored | null;
+  transcriptSegments: TranscriptSegmentDto[] | null;
+  objections: ObjectionItemDto[] | null;
   createdAt: Date;
   updatedAt: Date;
   complianceScore: {
@@ -143,6 +147,7 @@ export interface MeetingDetailResponse {
     id: string;
     type: ActionItemType;
     description: string;
+    timestampSeconds: number | null;
     createdAt: Date;
     updatedAt: Date;
   }>;
@@ -166,6 +171,20 @@ function parseScorecardResults(
 ): ScorecardCriterionResultDto[] | null {
   if (!Array.isArray(raw)) return null;
   return raw as unknown as ScorecardCriterionResultDto[];
+}
+
+function parseTranscriptSegments(
+  raw: Prisma.JsonValue | null | undefined,
+): TranscriptSegmentDto[] | null {
+  if (!Array.isArray(raw)) return null;
+  return raw as unknown as TranscriptSegmentDto[];
+}
+
+function parseObjections(
+  raw: Prisma.JsonValue | null | undefined,
+): ObjectionItemDto[] | null {
+  if (!Array.isArray(raw)) return null;
+  return raw as unknown as ObjectionItemDto[];
 }
 
 function parseFollowUpEmail(
@@ -578,6 +597,8 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
         : null,
       scorecardResults: parseScorecardResults(meeting.scorecardResults),
       followUpEmail: parseFollowUpEmail(meeting.followUpEmail),
+      transcriptSegments: parseTranscriptSegments(meeting.transcriptSegments),
+      objections: parseObjections(meeting.objections),
       createdAt: meeting.createdAt,
       updatedAt: meeting.updatedAt,
       complianceScore: meeting.complianceScore
@@ -593,6 +614,7 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
         id: item.id,
         type: item.type,
         description: item.description,
+        timestampSeconds: item.timestampSeconds ?? null,
         createdAt: item.createdAt,
         updatedAt: item.updatedAt,
       })),
@@ -800,12 +822,20 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
             meetingId: dto.meetingId,
             type: ActionItemType.TASK,
             description: item.trim(),
+            timestampSeconds: null as number | null,
           };
         }
+        const ts =
+          typeof item.timestampSeconds === 'number' &&
+          Number.isFinite(item.timestampSeconds) &&
+          item.timestampSeconds >= 0
+            ? Math.round(item.timestampSeconds)
+            : null;
         return {
           meetingId: dto.meetingId,
           type: item.type ?? ActionItemType.TASK,
           description: String(item.description ?? '').trim(),
+          timestampSeconds: ts,
         };
       })
       .filter((item) => item.description.length > 0);
@@ -825,11 +855,17 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
               status: true,
               audioUrl: true,
               scorecardResults: true,
+              transcriptSegments: true,
+              objections: true,
               complianceScore: {
                 select: { score: true, notes: true },
               },
               actionItems: {
-                select: { type: true, description: true },
+                select: {
+                  type: true,
+                  description: true,
+                  timestampSeconds: true,
+                },
                 orderBy: { createdAt: 'asc' },
               },
             },
@@ -859,7 +895,9 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
             existing.actionItems.every(
               (item, idx) =>
                 item.type === normalizedActionItems[idx].type &&
-                item.description === normalizedActionItems[idx].description,
+                item.description === normalizedActionItems[idx].description &&
+                (item.timestampSeconds ?? null) ===
+                  normalizedActionItems[idx].timestampSeconds,
             );
           const sameAudioUrl =
             !dto.audioUrl || existing.audioUrl === dto.audioUrl;
@@ -867,11 +905,21 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
             dto.scorecardResults === undefined ||
             JSON.stringify(existing.scorecardResults ?? null) ===
               JSON.stringify(dto.scorecardResults);
+          const sameSegments =
+            dto.transcriptSegments === undefined ||
+            JSON.stringify(existing.transcriptSegments ?? null) ===
+              JSON.stringify(dto.transcriptSegments);
+          const sameObjections =
+            dto.objections === undefined ||
+            JSON.stringify(existing.objections ?? null) ===
+              JSON.stringify(dto.objections);
           const isDuplicateDelivery =
             existing.status === MeetingStatus.COMPLETED &&
             targetStatus === MeetingStatus.COMPLETED &&
             sameAudioUrl &&
             sameScorecard &&
+            sameSegments &&
+            sameObjections &&
             existing.complianceScore !== null &&
             Number(existing.complianceScore.score) === resolvedScore &&
             (existing.complianceScore.notes ?? null) === resolvedNotes &&
@@ -895,6 +943,18 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
                 ? {
                     scorecardResults:
                       dto.scorecardResults as unknown as Prisma.InputJsonValue,
+                  }
+                : {}),
+              ...(dto.transcriptSegments !== undefined
+                ? {
+                    transcriptSegments:
+                      dto.transcriptSegments as unknown as Prisma.InputJsonValue,
+                  }
+                : {}),
+              ...(dto.objections !== undefined
+                ? {
+                    objections:
+                      dto.objections as unknown as Prisma.InputJsonValue,
                   }
                 : {}),
             },
@@ -943,9 +1003,10 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
       );
 
       const serializedActionItems = normalizedActionItems.map(
-        ({ type, description }) => ({
+        ({ type, description, timestampSeconds }) => ({
           type,
           description,
+          ...(timestampSeconds !== null ? { timestampSeconds } : {}),
         }),
       );
 
@@ -959,6 +1020,10 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
         ...(dto.audioUrl ? { audioUrl: dto.audioUrl } : {}),
         ...(dto.scorecardResults !== undefined
           ? { scorecardResults: dto.scorecardResults }
+          : {}),
+        ...(dto.objections !== undefined ? { objections: dto.objections } : {}),
+        ...(dto.transcriptSegments !== undefined
+          ? { transcriptSegments: dto.transcriptSegments }
           : {}),
       });
 

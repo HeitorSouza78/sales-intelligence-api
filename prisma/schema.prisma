@@ -118,9 +118,11 @@ model Meeting {
   audioUrl         String? // URL do áudio extraído (preenchido após o processamento)
   status           MeetingStatus @default(PENDING)
   userId           String        @db.Uuid
-  scorecardResults Json? // resultados critério por critério do Playbook
-  followUpEmail    Json? // cache do e-mail de follow-up gerado por IA ({ tone, subject, body, generatedAt })
-  createdAt        DateTime      @default(now())
+  scorecardResults   Json? // resultados critério por critério do Playbook
+  followUpEmail      Json? // cache do e-mail de follow-up gerado por IA ({ tone, subject, body, generatedAt })
+  transcriptSegments Json? // segmentos sincronizados [{ startSeconds, endSeconds, speaker?, text }]
+  objections         Json? // objeções estruturadas [{ category, objection, timestampSeconds?, severity?, handlingFeedback? }]
+  createdAt          DateTime      @default(now())
   updatedAt        DateTime      @updatedAt
 
   organization    Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
@@ -150,12 +152,13 @@ model ComplianceScore {
 }
 
 model ActionItem {
-  id          String         @id @default(uuid()) @db.Uuid
-  meetingId   String         @db.Uuid
-  type        ActionItemType
-  description String
-  createdAt   DateTime       @default(now())
-  updatedAt   DateTime       @updatedAt
+  id               String         @id @default(uuid()) @db.Uuid
+  meetingId        String         @db.Uuid
+  type             ActionItemType
+  description      String
+  timestampSeconds Int?
+  createdAt        DateTime       @default(now())
+  updatedAt        DateTime       @updatedAt
 
   meeting Meeting @relation(fields: [meetingId], references: [id], onDelete: Cascade)
 
