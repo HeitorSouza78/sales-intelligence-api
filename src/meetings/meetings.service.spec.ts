@@ -1,3 +1,7 @@
+import {
+  type BedrockRuntimeClient,
+  ConverseCommand,
+} from '@aws-sdk/client-bedrock-runtime';
 import { PutObjectCommand } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import {
@@ -145,11 +149,32 @@ describe('MeetingsService & MeetingsGateway (Multi-Tenant Organization + RBAC)',
     const meetingUpdateManyMock = vi.fn().mockResolvedValue({ count: 0 });
     const meetingDeleteMock = vi.fn().mockResolvedValue({});
     const meetingUpdateMock = vi.fn().mockResolvedValue({});
+    const playbookFindFirstMock = vi.fn().mockResolvedValue(null);
+    const bedrockSendMock = vi.fn().mockResolvedValue({
+      output: {
+        message: {
+          content: [
+            {
+              text: JSON.stringify({
+                subject: 'Próximos passos — Reunião iFood',
+                body: 'Olá! Obrigado pela conversa de hoje.\n\nSeguimos com o orçamento alinhado.',
+              }),
+            },
+          ],
+        },
+      },
+    });
+    const bedrockClient = {
+      send: bedrockSendMock,
+    } as unknown as BedrockRuntimeClient;
 
     const prisma = {
       user: {
         findUnique: userFindUniqueMock,
         findFirst: userFindFirstMock,
+      },
+      playbook: {
+        findFirst: playbookFindFirstMock,
       },
       meeting: {
         findMany: findManyMock,
@@ -187,7 +212,13 @@ describe('MeetingsService & MeetingsGateway (Multi-Tenant Organization + RBAC)',
       dispatchForMeeting: dispatchForMeetingMock,
     } as unknown as WebhooksService;
 
-    const service = new MeetingsService(prisma, gateway, config, webhooksService);
+    const service = new MeetingsService(
+      prisma,
+      gateway,
+      config,
+      webhooksService,
+      bedrockClient,
+    );
     return {
       service,
       tx,
@@ -198,6 +229,8 @@ describe('MeetingsService & MeetingsGateway (Multi-Tenant Organization + RBAC)',
       meetingUpdateManyMock,
       meetingDeleteMock,
       meetingUpdateMock,
+      playbookFindFirstMock,
+      bedrockSendMock,
       findManyMock,
       findFirstMock,
       serverTo,
@@ -588,5 +621,209 @@ describe('MeetingsService & MeetingsGateway (Multi-Tenant Organization + RBAC)',
 
     expect(res).toEqual({ meetingId: MEETING_ID });
     expect(dispatchForMeetingMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('createUploadUrl inclui x-amz-meta-playbook-id em requiredHeaders e persiste playbookId quando informado', async () => {
+    const PLAYBOOK_ID = '55555555-5555-4555-8555-555555555555';
+    const { service, playbookFindFirstMock, meetingCreateMock } =
+      createService();
+    playbookFindFirstMock.mockResolvedValueOnce({ id: PLAYBOOK_ID });
+    vi.mocked(getSignedUrl).mockClear();
+
+    const result = await service.createUploadUrl(MANAGER_A, {
+      title: 'Discovery SPIN',
+      fileSize: 2048,
+      playbookId: PLAYBOOK_ID,
+    });
+
+    expect(result.requiredHeaders).toEqual({
+      'Content-Type': 'video/mp4',
+      'x-amz-meta-playbook-id': PLAYBOOK_ID,
+    });
+
+    const signedCall = vi.mocked(getSignedUrl).mock.calls[0];
+    const putCommand = signedCall[1] as PutObjectCommand;
+    expect(putCommand.input.Metadata).toEqual({
+      plan: Plan.BASIC,
+      'playbook-id': PLAYBOOK_ID,
+    });
+    expect(signedCall[2]).toEqual(
+      expect.objectContaining({
+        unhoistableHeaders: new Set(['x-amz-meta-playbook-id']),
+      }),
+    );
+    expect(meetingCreateMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ playbookId: PLAYBOOK_ID }),
+      }),
+    );
+  });
+
+  it('createUploadUrl rejeita playbookId inexistente ou de outra organização com 404', async () => {
+    const { service, playbookFindFirstMock } = createService();
+    playbookFindFirstMock.mockResolvedValueOnce(null);
+
+    await expect(
+      service.createUploadUrl(MANAGER_A, {
+        title: 'Discovery SPIN',
+        fileSize: 1024,
+        playbookId: '66666666-6666-4666-8666-666666666666',
+      }),
+    ).rejects.toThrow(NotFoundException);
+  });
+
+  it('processAwsWebhook persiste scorecardResults e emite no WebSocket mantendo retrocompatibilidade', async () => {
+    const { service, tx, roomEmit } = createService();
+    const scorecard = [
+      {
+        criterionId: 'spin-1',
+        title: 'Situação',
+        weight: 4,
+        met: true,
+        score: 92,
+        evidence: 'Vendedor mapeou o CRM atual.',
+        coachingTip: 'Aprofundar métricas de conversão.',
+      },
+    ];
+
+    await service.processAwsWebhook({
+      meetingId: MEETING_ID,
+      status: MeetingStatus.COMPLETED,
+      audioUrl: OWNER_AUDIO,
+      complianceScore: 92,
+      type: 'DEMO',
+      notes: 'Resumo: Excelente discovery',
+      actionItems: ['Enviar proposta até sexta'],
+      scorecardResults: scorecard,
+    });
+
+    expect(tx.meeting.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          scorecardResults: scorecard,
+        }),
+      }),
+    );
+    expect(roomEmit).toHaveBeenCalledWith(
+      'meeting.analyzed',
+      expect.objectContaining({
+        scorecardResults: scorecard,
+      }),
+    );
+  });
+
+  it('generateFollowUpEmail invoca Bedrock, salva cache e reutiliza cache no mesmo tom (e força regenerate)', async () => {
+    const { service, findFirstMock, meetingUpdateMock, bedrockSendMock } =
+      createService();
+
+    const completedMeeting = {
+      id: MEETING_ID,
+      organizationId: ORG_A,
+      title: 'Reunião iFood',
+      status: MeetingStatus.COMPLETED,
+      userId: OWNER_ID,
+      user: { id: OWNER_ID, name: 'Ana Gestora', email: 'ana@orga.com' },
+      organization: { name: 'Org A', plan: Plan.BASIC },
+      playbook: { id: 'pb-1', name: 'SPIN', methodology: 'SPIN' },
+      complianceScore: { score: '90.00', notes: 'Resumo: Cliente interessado' },
+      actionItems: [
+        { type: ActionItemType.TASK, description: 'Enviar proposta comercial' },
+      ],
+      scorecardResults: null,
+      followUpEmail: null,
+    };
+    findFirstMock.mockResolvedValueOnce(completedMeeting);
+
+    const first = await service.generateFollowUpEmail(MEETING_ID, MANAGER_A, {
+      tone: 'CONSULTATIVE',
+    });
+
+    expect(first.cached).toBe(false);
+    expect(first.tone).toBe('CONSULTATIVE');
+    expect(first.subject).toContain('Reunião iFood');
+    expect(bedrockSendMock).toHaveBeenCalledTimes(1);
+    expect(bedrockSendMock.mock.calls[0][0]).toBeInstanceOf(ConverseCommand);
+    expect(meetingUpdateMock).toHaveBeenCalledTimes(1);
+
+    // 2ª chamada com o mesmo tom usa o cache sem chamar Bedrock novamente
+    findFirstMock.mockResolvedValueOnce({
+      ...completedMeeting,
+      followUpEmail: {
+        tone: first.tone,
+        subject: first.subject,
+        body: first.body,
+        generatedAt: first.generatedAt,
+      },
+    });
+    const second = await service.generateFollowUpEmail(MEETING_ID, MANAGER_A, {
+      tone: 'CONSULTATIVE',
+    });
+    expect(second.cached).toBe(true);
+    expect(bedrockSendMock).toHaveBeenCalledTimes(1);
+
+    // 3ª chamada com regenerate=true força nova chamada ao Bedrock
+    findFirstMock.mockResolvedValueOnce({
+      ...completedMeeting,
+      followUpEmail: {
+        tone: first.tone,
+        subject: first.subject,
+        body: first.body,
+        generatedAt: first.generatedAt,
+      },
+    });
+    const third = await service.generateFollowUpEmail(MEETING_ID, MANAGER_A, {
+      tone: 'CONSULTATIVE',
+      regenerate: true,
+    });
+    expect(third.cached).toBe(false);
+    expect(bedrockSendMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('generateFollowUpEmail bloqueia reunião PENDING (400), cross-org (404) e SELLER em reunião de colega (403)', async () => {
+    const { service, findFirstMock } = createService();
+
+    // PENDING -> 400
+    findFirstMock.mockResolvedValueOnce({
+      id: MEETING_ID,
+      organizationId: ORG_A,
+      title: 'Pendente',
+      status: MeetingStatus.PENDING,
+      userId: OWNER_ID,
+      user: { id: OWNER_ID, name: 'Ana', email: 'ana@orga.com' },
+      organization: { name: 'Org A', plan: Plan.BASIC },
+      playbook: null,
+      complianceScore: null,
+      actionItems: [],
+      scorecardResults: null,
+      followUpEmail: null,
+    });
+    await expect(
+      service.generateFollowUpEmail(MEETING_ID, MANAGER_A, {}),
+    ).rejects.toThrow(BadRequestException);
+
+    // Cross-org -> 404
+    findFirstMock.mockResolvedValueOnce(null);
+    await expect(
+      service.generateFollowUpEmail(MEETING_ID, MANAGER_B, {}),
+    ).rejects.toThrow(NotFoundException);
+
+    // SELLER em reunião de colega -> 403
+    findFirstMock.mockResolvedValueOnce({
+      id: MEETING_ID,
+      organizationId: ORG_A,
+      title: 'Reunião do colega',
+      status: MeetingStatus.COMPLETED,
+      userId: OWNER_ID,
+      user: { id: OWNER_ID, name: 'Ana', email: 'ana@orga.com' },
+      organization: { name: 'Org A', plan: Plan.BASIC },
+      playbook: null,
+      complianceScore: null,
+      actionItems: [],
+      scorecardResults: null,
+      followUpEmail: null,
+    });
+    await expect(
+      service.generateFollowUpEmail(MEETING_ID, SELLER_A, {}),
+    ).rejects.toThrow(ForbiddenException);
   });
 });

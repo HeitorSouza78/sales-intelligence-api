@@ -1,5 +1,14 @@
 import { Type } from 'class-transformer';
-import { IsInt, IsNotEmpty, IsString, Max, MaxLength, Min } from 'class-validator';
+import {
+  IsInt,
+  IsNotEmpty,
+  IsOptional,
+  IsString,
+  IsUUID,
+  Max,
+  MaxLength,
+  Min,
+} from 'class-validator';
 
 export const MAX_FILE_SIZE_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB
 
@@ -14,6 +23,10 @@ export class CreateUploadUrlDto {
   @Min(1)
   @Max(MAX_FILE_SIZE_BYTES)
   fileSize: number;
+
+  @IsOptional()
+  @IsUUID()
+  playbookId?: string;
 }
 
 export interface UploadUrlResponse {

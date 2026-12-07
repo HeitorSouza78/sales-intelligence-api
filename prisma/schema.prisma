@@ -45,8 +45,28 @@ model Organization {
   meetings         Meeting[]
   webhookEndpoints WebhookEndpoint[]
   invites          OrganizationInvite[]
+  playbooks        Playbook[]
 
   @@map("organizations")
+}
+
+model Playbook {
+  id             String   @id @default(uuid()) @db.Uuid
+  organizationId String   @db.Uuid
+  name           String
+  methodology    String   @default("CUSTOM")
+  description    String?
+  criteria       Json
+  isDefault      Boolean  @default(false)
+  isActive       Boolean  @default(true)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  meetings     Meeting[]
+
+  @@index([organizationId, isActive])
+  @@map("playbooks")
 }
 
 model OrganizationInvite {
@@ -89,23 +109,28 @@ model User {
 }
 
 model Meeting {
-  id             String        @id @default(uuid()) @db.Uuid
-  organizationId String        @db.Uuid
-  title          String
-  scheduledAt    DateTime // data da reunião
-  videoUrl       String // URL do vídeo original no S3
-  audioUrl       String? // URL do áudio extraído (preenchido após o processamento)
-  status         MeetingStatus @default(PENDING)
-  userId         String        @db.Uuid
-  createdAt      DateTime      @default(now())
-  updatedAt      DateTime      @updatedAt
+  id               String        @id @default(uuid()) @db.Uuid
+  organizationId   String        @db.Uuid
+  playbookId       String?       @db.Uuid
+  title            String
+  scheduledAt      DateTime // data da reunião
+  videoUrl         String // URL do vídeo original no S3
+  audioUrl         String? // URL do áudio extraído (preenchido após o processamento)
+  status           MeetingStatus @default(PENDING)
+  userId           String        @db.Uuid
+  scorecardResults Json? // resultados critério por critério do Playbook
+  followUpEmail    Json? // cache do e-mail de follow-up gerado por IA ({ tone, subject, body, generatedAt })
+  createdAt        DateTime      @default(now())
+  updatedAt        DateTime      @updatedAt
 
   organization    Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  playbook        Playbook?        @relation(fields: [playbookId], references: [id], onDelete: SetNull)
   user            User             @relation(fields: [userId], references: [id], onDelete: Cascade)
   complianceScore ComplianceScore?
   actionItems     ActionItem[]
 
   @@index([organizationId, createdAt])
+  @@index([playbookId])
   @@index([userId])
   @@index([status])
   @@map("meetings")

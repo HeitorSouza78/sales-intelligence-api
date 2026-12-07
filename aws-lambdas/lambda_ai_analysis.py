@@ -81,15 +81,26 @@ bedrock_runtime = boto3.client("bedrock-runtime", region_name=BEDROCK_REGION)
 MeetingCategory = Literal["DEMO", "NEGOTIATION", "FOLLOW_UP", "CLOSING"]
 
 
-class BedrockAnalysisResult(TypedDict):
+class ScorecardCriterionResult(TypedDict, total=False):
+    criterionId: str
+    title: str
+    weight: int
+    met: bool
+    score: int
+    evidence: str
+    coachingTip: str
+
+
+class BedrockAnalysisResult(TypedDict, total=False):
     complianceScore: int
     type: MeetingCategory
     summary: str
     keywords: list[str]
     actionItems: list[str]
+    scorecardResults: list[ScorecardCriterionResult]
 
 
-class WebhookPayload(TypedDict):
+class WebhookPayload(TypedDict, total=False):
     meetingId: str
     status: Literal["COMPLETED"]
     audioUrl: str
@@ -97,6 +108,7 @@ class WebhookPayload(TypedDict):
     type: MeetingCategory
     notes: str
     actionItems: list[str]
+    scorecardResults: list[ScorecardCriterionResult]
 
 
 @dataclass(frozen=True, slots=True)
@@ -325,13 +337,57 @@ def _parse_and_validate_analysis(raw_text: str) -> BedrockAnalysisResult:
         )
     action_items = [str(item).strip() for item in raw_items if str(item).strip()]
 
-    return {
+    result: BedrockAnalysisResult = {
         "complianceScore": score,
         "type": meeting_type,  # type: ignore[typeddict-item]
         "summary": summary,
         "keywords": keywords,
         "actionItems": action_items,
     }
+
+    raw_scorecard = parsed.get("scorecardResults")
+    if isinstance(raw_scorecard, list) and len(raw_scorecard) > 0:
+        normalized_scorecard: list[ScorecardCriterionResult] = []
+        for idx, entry in enumerate(raw_scorecard):
+            if not isinstance(entry, dict):
+                continue
+            criterion_id = str(entry.get("criterionId") or f"c-{idx + 1}").strip()[:100]
+            title = str(entry.get("title") or "").strip()[:160]
+            if not title:
+                continue
+            try:
+                weight = int(round(float(entry.get("weight", 3))))
+            except (TypeError, ValueError):
+                weight = 3
+            weight = max(1, min(5, weight))
+
+            try:
+                c_score = int(round(float(entry.get("score", 0))))
+            except (TypeError, ValueError):
+                c_score = 0
+            c_score = max(0, min(100, c_score))
+
+            met = bool(entry.get("met", c_score >= 60))
+            evidence = str(entry.get("evidence") or "").strip()[:1000]
+            coaching_tip = str(entry.get("coachingTip") or "").strip()[:1000]
+
+            item_res: ScorecardCriterionResult = {
+                "criterionId": criterion_id,
+                "title": title,
+                "weight": weight,
+                "met": met,
+                "score": c_score,
+            }
+            if evidence:
+                item_res["evidence"] = evidence
+            if coaching_tip:
+                item_res["coachingTip"] = coaching_tip
+            normalized_scorecard.append(item_res)
+
+        if normalized_scorecard:
+            result["scorecardResults"] = normalized_scorecard
+
+    return result
 
 
 def normalize_plan(raw_plan: str | None) -> str:
@@ -342,20 +398,64 @@ def normalize_plan(raw_plan: str | None) -> str:
     return candidate if candidate in VALID_PLANS else DEFAULT_PLAN
 
 
-def get_audio_plan(source: SourceAudio) -> str:
-    """Lê o metadado ``plan`` do objeto audio.mp3 no S3 (fallback seguro: BASIC)."""
+_UUID_RE: Final[re.Pattern[str]] = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+
+
+def get_audio_metadata(source: SourceAudio) -> tuple[str, str | None]:
+    """Lê os metadados ``plan`` e ``playbook-id`` do objeto audio.mp3 no S3."""
     try:
         head = s3_client.head_object(Bucket=source.bucket, Key=source.key)
         metadata = head.get("Metadata") or {}
-        return normalize_plan(metadata.get("plan"))
+        plan = normalize_plan(metadata.get("plan"))
+        raw_playbook = str(metadata.get("playbook-id") or "").strip().lower()
+        playbook_id = raw_playbook if raw_playbook and _UUID_RE.fullmatch(raw_playbook) else None
+        return plan, playbook_id
     except (ClientError, BotoCoreError) as exc:
         logger.warning(
-            "Falha ao ler metadado 'plan' de %s (%s). Usando fallback %s.",
+            "Falha ao ler metadados de %s (%s). Usando fallback %s.",
             source.key,
             exc,
             DEFAULT_PLAN,
         )
-        return DEFAULT_PLAN
+        return DEFAULT_PLAN, None
+
+
+def get_audio_plan(source: SourceAudio) -> str:
+    """Lê o metadado ``plan`` do objeto audio.mp3 no S3 (fallback seguro: BASIC)."""
+    plan, _ = get_audio_metadata(source)
+    return plan
+
+
+def fetch_playbook(playbook_id: str) -> dict[str, Any] | None:
+    """Busca critérios do playbook via endpoint interno autenticado da API NestJS."""
+    if not WEBHOOK_URL or not WEBHOOK_SECRET:
+        return None
+    base_url = WEBHOOK_URL.split("/meetings/webhook/aws", 1)[0].rstrip("/")
+    url = f"{base_url}/playbooks/internal/{playbook_id}"
+    req = urllib.request.Request(
+        url=url,
+        headers={
+            "Accept": "application/json",
+            "x-webhook-secret": WEBHOOK_SECRET,
+            "ngrok-skip-browser-warning": "true",
+            "User-Agent": "SalesIntelligence-Lambda/1.0",
+        },
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("criteria"), list):
+                return data
+    except Exception as exc:
+        logger.warning(
+            "Não foi possível carregar playbook %s (%s). Prosseguindo com análise geral.",
+            playbook_id,
+            exc,
+        )
+    return None
 
 
 def resolve_bedrock_model_candidates(plan: str) -> list[str]:
@@ -386,9 +486,17 @@ def analyze_transcript_with_bedrock(
     transcript_text: str,
     plan: str = DEFAULT_PLAN,
     meeting_id: str | None = None,
+    playbook: dict[str, Any] | None = None,
 ) -> BedrockAnalysisResult:
     """Envia a transcrição ao Amazon Bedrock via Converse API (unificada Nova/Claude)."""
     resolved_plan = normalize_plan(plan)
+    criteria_list = (
+        playbook.get("criteria")
+        if isinstance(playbook, dict) and isinstance(playbook.get("criteria"), list)
+        else []
+    )
+    has_playbook = len(criteria_list) > 0
+
     system_prompt = (
         "Você é um auditor sênior de inteligência comercial e dados. "
         "Sua função é analisar a transcrição da reunião e extrair informações fiéis ao texto.\n"
@@ -401,8 +509,37 @@ def analyze_transcript_with_bedrock(
         "5. Retorne ESTRITAMENTE um objeto JSON válido, sem markdown e sem texto adicional."
     )
 
-    user_prompt = f"""Analise a transcrição da reunião abaixo.
+    if has_playbook:
+        pb_name = str(playbook.get("name", "Playbook Customizado")) if playbook else "Playbook"
+        pb_methodology = str(playbook.get("methodology", "CUSTOM")) if playbook else "CUSTOM"
+        criteria_lines = "\n".join(
+            f"- criterionId=\"{c.get('id', f'c-{i+1}')}\" | title=\"{c.get('title', '')}\" | weight={c.get('weight', 3)} | pergunta: {c.get('question', '')}"
+            for i, c in enumerate(criteria_list)
+            if isinstance(c, dict)
+        )
+        scorecard_prompt_block = f"""
+Além da análise geral, audite rigorosamente a transcrição segundo o Playbook "{pb_name}" (Metodologia: {pb_methodology}).
+Avalie CADA critério abaixo e inclua o array "scorecardResults" no JSON, calculando "complianceScore" como a média ponderada (pelos pesos) dos critérios:
+{criteria_lines}
 
+Formato obrigatório de cada item em "scorecardResults":
+{{
+  "criterionId": "<exatamente o criterionId informado>",
+  "title": "<título do critério>",
+  "weight": <inteiro de 1 a 5>,
+  "met": <true se o vendedor cumpriu o critério, false caso contrário>,
+  "score": <inteiro de 0 a 100>,
+  "evidence": "<trecho ou evidência concreta da transcrição que justifica a nota>",
+  "coachingTip": "<dica prática e acionável de coaching em 1 frase para o vendedor>"
+}}
+"""
+        scorecard_json_field = ',\n  "scorecardResults": [ ... ]'
+    else:
+        scorecard_prompt_block = ""
+        scorecard_json_field = ""
+
+    user_prompt = f"""Analise a transcrição da reunião abaixo.
+{scorecard_prompt_block}
 Extraia os dados EXATAMENTE neste formato JSON:
 {{
   "complianceScore": <inteiro de 0 a 100 avaliando clareza e postura>,
@@ -413,7 +550,7 @@ Extraia os dados EXATAMENTE neste formato JSON:
     "<Extraia valores exatos de orçamento se mencionados (ex: R$ 25.000 a R$ 30.000)>",
     "<Extraia prazos exatos se mencionados (ex: aprovar até sexta-feira)>",
     "<Extraia apenas próximos passos literais ditos no texto, sem inventar nada>"
-  ]
+  ]{scorecard_json_field}
 }}
 
 Transcrição da reunião:
@@ -423,6 +560,7 @@ Transcrição da reunião:
 """
 
     candidates = resolve_bedrock_model_candidates(resolved_plan)
+    max_tokens = 2048 if has_playbook else 1024
 
     raw_text = ""
     used_model_id = ""
@@ -433,7 +571,7 @@ Transcrição da reunião:
                 modelId=model_id,
                 system=[{"text": system_prompt}],
                 messages=[{"role": "user", "content": [{"text": user_prompt}]}],
-                inferenceConfig={"maxTokens": 1024, "temperature": 0.1},
+                inferenceConfig={"maxTokens": max_tokens, "temperature": 0.1},
             )
             blocks = response.get("output", {}).get("message", {}).get("content", [])
             raw_text = "".join(b.get("text", "") for b in blocks).strip()
@@ -505,6 +643,8 @@ def send_webhook(source: SourceAudio, analysis: BedrockAnalysisResult) -> None:
         "notes": formatted_notes,
         "actionItems": analysis["actionItems"],
     }
+    if analysis.get("scorecardResults"):
+        payload["scorecardResults"] = analysis["scorecardResults"]
 
     body_bytes = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
@@ -549,7 +689,8 @@ def send_webhook(source: SourceAudio, analysis: BedrockAnalysisResult) -> None:
 
 def process_audio_record(record: dict[str, Any]) -> str:
     source = parse_audio_record(record)
-    plan = get_audio_plan(source)
+    plan, playbook_id = get_audio_metadata(source)
+    playbook = fetch_playbook(playbook_id) if playbook_id else None
     logger.info(
         json.dumps(
             {
@@ -557,6 +698,8 @@ def process_audio_record(record: dict[str, Any]) -> str:
                 "meetingId": source.meeting_id,
                 "userId": source.user_id,
                 "plan": plan,
+                "playbookId": playbook_id,
+                "playbookLoaded": playbook is not None,
                 "key": source.key,
             }
         )
@@ -566,6 +709,7 @@ def process_audio_record(record: dict[str, Any]) -> str:
         transcript_text,
         plan=plan,
         meeting_id=source.meeting_id,
+        playbook=playbook,
     )
     send_webhook(source, analysis)
     return source.meeting_id

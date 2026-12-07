@@ -264,18 +264,25 @@ def process_video(source: SourceVideo, declared_size: int) -> str:
         video_path = workdir / "original.mp4"
         audio_path = workdir / "audio.mp3"
 
-        # Fonte de verdade do tamanho e do plano: metadados atuais no S3.
+        # Fonte de verdade do tamanho, do plano e do playbook: metadados atuais no S3.
         head = s3_client.head_object(Bucket=source.bucket, Key=source.key)
         video_size = int(head.get("ContentLength", declared_size))
         metadata = head.get("Metadata") or {}
         plan = normalize_plan(metadata.get("plan"))
+        raw_playbook_id = str(metadata.get("playbook-id") or "").strip().lower()
+        playbook_id = (
+            raw_playbook_id
+            if raw_playbook_id and re.fullmatch(_UUID, raw_playbook_id)
+            else None
+        )
         ensure_capacity(video_size, workdir)
 
         logger.info(
-            "Baixando vídeo meeting=%s user=%s plan=%s size=%d",
+            "Baixando vídeo meeting=%s user=%s plan=%s playbook=%s size=%d",
             source.meeting_id,
             source.user_id,
             plan,
+            playbook_id or "none",
             video_size,
         )
         s3_client.download_file(source.bucket, source.key, str(video_path))
@@ -286,11 +293,16 @@ def process_video(source: SourceVideo, declared_size: int) -> str:
         # O vídeo não é mais necessário: libera disco antes do upload.
         video_path.unlink(missing_ok=True)
 
+        audio_metadata: dict[str, str] = {"plan": plan}
+        if playbook_id:
+            audio_metadata["playbook-id"] = playbook_id
+
         logger.info(
-            "Enviando áudio meeting=%s key=%s plan=%s",
+            "Enviando áudio meeting=%s key=%s plan=%s playbook=%s",
             source.meeting_id,
             source.audio_key,
             plan,
+            playbook_id or "none",
         )
         s3_client.upload_file(
             str(audio_path),
@@ -298,7 +310,7 @@ def process_video(source: SourceVideo, declared_size: int) -> str:
             source.audio_key,
             ExtraArgs={
                 "ContentType": "audio/mpeg",
-                "Metadata": {"plan": plan},
+                "Metadata": audio_metadata,
             },
         )
         return source.audio_key

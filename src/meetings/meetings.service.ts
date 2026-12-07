@@ -1,5 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import {
+  BedrockRuntimeClient,
+  ConverseCommand,
+} from '@aws-sdk/client-bedrock-runtime';
+import {
   CopyObjectCommand,
   GetObjectCommand,
   HeadObjectCommand,
@@ -31,12 +35,19 @@ import {
 import type { AuthenticatedUser } from '../auth/jwt-auth.guard.js';
 import { WebhooksService } from '../integrations/webhooks.service.js';
 import { PrismaService } from '../prisma/prisma.service.js';
-import { AwsWebhookDto } from './dto/aws-webhook.dto.js';
+import {
+  AwsWebhookDto,
+  type ScorecardCriterionResultDto,
+} from './dto/aws-webhook.dto.js';
 import {
   CreateUploadUrlDto,
   MAX_FILE_SIZE_BYTES,
   UploadUrlResponse,
 } from './dto/create-upload-url.dto.js';
+import {
+  type FollowUpTone,
+  GenerateFollowUpEmailDto,
+} from './dto/follow-up-email.dto.js';
 import { MeetingsGateway } from './meetings.gateway.js';
 
 const ALLOWED_CONTENT_TYPE = 'video/mp4';
@@ -89,6 +100,23 @@ function extractMeetingTypeFromNotes(
   return match ? match[1].toUpperCase() : null;
 }
 
+export interface MeetingPlaybookSummary {
+  id: string;
+  name: string;
+  methodology: string;
+}
+
+export interface FollowUpEmailStored {
+  tone: FollowUpTone;
+  subject: string;
+  body: string;
+  generatedAt: string;
+}
+
+export interface FollowUpEmailResponse extends FollowUpEmailStored {
+  cached: boolean;
+}
+
 export interface MeetingDetailResponse {
   id: string;
   organizationId: string;
@@ -99,6 +127,9 @@ export interface MeetingDetailResponse {
   status: MeetingStatus;
   userId: string;
   owner: MeetingOwnerSummary;
+  playbook: MeetingPlaybookSummary | null;
+  scorecardResults: ScorecardCriterionResultDto[] | null;
+  followUpEmail: FollowUpEmailStored | null;
   createdAt: Date;
   updatedAt: Date;
   complianceScore: {
@@ -117,10 +148,54 @@ export interface MeetingDetailResponse {
   }>;
 }
 
+const DEFAULT_BEDROCK_MODEL_BASIC = 'amazon.nova-lite-v1:0';
+const DEFAULT_BEDROCK_MODEL_ENTERPRISE =
+  'us.anthropic.claude-3-5-sonnet-20241022-v2:0';
+
+const TONE_INSTRUCTIONS: Record<FollowUpTone, string> = {
+  CONSULTATIVE:
+    'Tom consultivo, empático e parceiro: destaque entendimento das dores, valor gerado e próximos passos claros sem soar agressivo.',
+  DIRECT:
+    'Tom direto, objetivo e orientado a ação: parágrafos curtos, lista enxuta de próximos passos com prazos e chamada para confirmação.',
+  EXECUTIVE:
+    'Tom executivo e estratégico: foco em impacto de negócio, ROI, alinhamento com stakeholders e resumo conciso em bullet points.',
+};
+
+function parseScorecardResults(
+  raw: Prisma.JsonValue | null | undefined,
+): ScorecardCriterionResultDto[] | null {
+  if (!Array.isArray(raw)) return null;
+  return raw as unknown as ScorecardCriterionResultDto[];
+}
+
+function parseFollowUpEmail(
+  raw: Prisma.JsonValue | null | undefined,
+): FollowUpEmailStored | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  if (
+    typeof obj.tone === 'string' &&
+    typeof obj.subject === 'string' &&
+    typeof obj.body === 'string' &&
+    typeof obj.generatedAt === 'string'
+  ) {
+    return {
+      tone: obj.tone as FollowUpTone,
+      subject: obj.subject,
+      body: obj.body,
+      generatedAt: obj.generatedAt,
+    };
+  }
+  return null;
+}
+
 @Injectable()
 export class MeetingsService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(MeetingsService.name);
   private readonly s3: S3Client;
+  private readonly bedrock: BedrockRuntimeClient;
+  private readonly bedrockModelBasic: string;
+  private readonly bedrockModelEnterprise: string;
   private readonly bucket: string;
   private staleSweepTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -129,27 +204,45 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
     private readonly meetingsGateway: MeetingsGateway,
     config: ConfigService,
     @Optional() private readonly webhooksService?: WebhooksService,
+    @Optional() bedrockClient?: BedrockRuntimeClient,
   ) {
     this.bucket = config.getOrThrow<string>('S3_BUCKET_NAME');
+    const awsRegion = config.getOrThrow<string>('AWS_REGION');
+    const bedrockRegion = config.get<string>('BEDROCK_REGION') || awsRegion;
+    this.bedrockModelBasic =
+      config.get<string>('BEDROCK_MODEL_BASIC') || DEFAULT_BEDROCK_MODEL_BASIC;
+    this.bedrockModelEnterprise =
+      config.get<string>('BEDROCK_MODEL_ENTERPRISE') ||
+      DEFAULT_BEDROCK_MODEL_ENTERPRISE;
     const accessKeyId = config.get<string>('AWS_ACCESS_KEY_ID');
     const secretAccessKey = config.get<string>('AWS_SECRET_ACCESS_KEY');
     const sessionToken = config.get<string>('AWS_SESSION_TOKEN');
 
+    const credentialsConfig =
+      accessKeyId && secretAccessKey
+        ? {
+            credentials: {
+              accessKeyId,
+              secretAccessKey,
+              ...(sessionToken ? { sessionToken } : {}),
+            },
+          }
+        : {};
+
     // Usa credenciais do .env quando definidas localmente; em produção (EC2/ECS) usa IAM Role.
     // requestChecksumCalculation: 'WHEN_REQUIRED' evita x-amz-checksum-crc32=AAAAAA== em Presigned URLs.
     this.s3 = new S3Client({
-      region: config.getOrThrow<string>('AWS_REGION'),
+      region: awsRegion,
       requestChecksumCalculation: 'WHEN_REQUIRED',
-      ...(accessKeyId && secretAccessKey
-        ? {
-          credentials: {
-            accessKeyId,
-            secretAccessKey,
-            ...(sessionToken ? { sessionToken } : {}),
-          },
-        }
-        : {}),
+      ...credentialsConfig,
     });
+
+    this.bedrock =
+      bedrockClient ??
+      new BedrockRuntimeClient({
+        region: bedrockRegion,
+        ...credentialsConfig,
+      });
   }
 
   onModuleInit(): void {
@@ -321,6 +414,7 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
         userId: true,
         status: true,
         videoUrl: true,
+        playbookId: true,
         createdAt: true,
         organization: {
           select: { plan: true },
@@ -349,6 +443,10 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
     }
 
     const plan = meeting.organization.plan;
+    const s3Metadata: Record<string, string> = {
+      plan,
+      ...(meeting.playbookId ? { 'playbook-id': meeting.playbookId } : {}),
+    };
     // Preserva rigorosamente o prefixo S3 meetings/{ownerUserId}/{meetingId}/original.mp4
     const key = `meetings/${meeting.userId}/${meeting.id}/original.mp4`;
 
@@ -367,7 +465,7 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
           CopySource: `${this.bucket}/${key}`,
           Key: key,
           ContentType: ALLOWED_CONTENT_TYPE,
-          Metadata: { plan },
+          Metadata: s3Metadata,
           MetadataDirective: 'REPLACE',
         }),
       );
@@ -391,12 +489,15 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
         Bucket: this.bucket,
         Key: key,
         ContentType: ALLOWED_CONTENT_TYPE,
-        Metadata: { plan },
+        Metadata: s3Metadata,
       });
 
       const uploadUrl = await getSignedUrl(this.s3, command, {
         expiresIn: PRESIGNED_URL_TTL_SECONDS,
         unsignableHeaders: new Set(['x-amz-meta-plan']),
+        ...(meeting.playbookId
+          ? { unhoistableHeaders: new Set(['x-amz-meta-playbook-id']) }
+          : {}),
       });
 
       await this.prisma.meeting.update({
@@ -416,6 +517,9 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
         expiresInSeconds: PRESIGNED_URL_TTL_SECONDS,
         requiredHeaders: {
           'Content-Type': ALLOWED_CONTENT_TYPE,
+          ...(meeting.playbookId
+            ? { 'x-amz-meta-playbook-id': meeting.playbookId }
+            : {}),
         },
       };
     }
@@ -430,6 +534,9 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
       include: {
         user: {
           select: { id: true, name: true, email: true },
+        },
+        playbook: {
+          select: { id: true, name: true, methodology: true },
         },
         complianceScore: true,
         actionItems: {
@@ -462,6 +569,15 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
       status: meeting.status,
       userId: meeting.userId,
       owner: meeting.user,
+      playbook: meeting.playbook
+        ? {
+            id: meeting.playbook.id,
+            name: meeting.playbook.name,
+            methodology: meeting.playbook.methodology,
+          }
+        : null,
+      scorecardResults: parseScorecardResults(meeting.scorecardResults),
+      followUpEmail: parseFollowUpEmail(meeting.followUpEmail),
       createdAt: meeting.createdAt,
       updatedAt: meeting.updatedAt,
       complianceScore: meeting.complianceScore
@@ -564,21 +680,47 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
       throw new UnauthorizedException('User no longer exists');
     }
 
+    let resolvedPlaybookId: string | null = null;
+    if (dto.playbookId) {
+      const playbook = await this.prisma.playbook.findFirst({
+        where: {
+          id: dto.playbookId,
+          organizationId: user.organizationId,
+          isActive: true,
+        },
+        select: { id: true },
+      });
+      if (!playbook) {
+        throw new NotFoundException(
+          'Playbook não encontrado nesta organização.',
+        );
+      }
+      resolvedPlaybookId = playbook.id;
+    }
+
     const resolvedPlan = user.organization?.plan ?? user.plan;
     const meetingId = randomUUID();
     // Preserva o prefixo S3 meetings/{userId}/{meetingId}/original.mp4 (contrato com Lambdas AWS).
     const key = `meetings/${user.id}/${meetingId}/original.mp4`;
     // O @aws-sdk/s3-request-presigner promove Metadata.plan para a query string
-    // assinada (&x-amz-meta-plan=...). Enviar x-amz-meta-plan também como header
-    // HTTP faz o S3 rejeitar o PUT com 403 AccessDenied (HeadersNotSigned).
+    // assinada (&x-amz-meta-plan=...). Para playbook-id, usamos unhoistableHeaders
+    // para que o navegador envie x-amz-meta-playbook-id explicitamente via requiredHeaders.
     const requiredHeaders: Record<string, string> = {
       'Content-Type': ALLOWED_CONTENT_TYPE,
+      ...(resolvedPlaybookId
+        ? { 'x-amz-meta-playbook-id': resolvedPlaybookId }
+        : {}),
+    };
+
+    const s3Metadata: Record<string, string> = {
+      plan: resolvedPlan,
+      ...(resolvedPlaybookId ? { 'playbook-id': resolvedPlaybookId } : {}),
     };
 
     let uploadUrl: string;
     try {
-      // ContentType, ContentLength e Metadata.plan (x-amz-meta-plan) entram
-      // na assinatura SigV4: o S3 rejeita qualquer tentativa de adulterar o plano.
+      // ContentType, ContentLength e Metadata (plan e opcionalmente playbook-id) entram
+      // na assinatura SigV4: o S3 rejeita qualquer tentativa de adulterar o plano ou playbook.
       uploadUrl = await getSignedUrl(
         this.s3,
         new PutObjectCommand({
@@ -586,9 +728,14 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
           Key: key,
           ContentType: ALLOWED_CONTENT_TYPE,
           ContentLength: dto.fileSize,
-          Metadata: { plan: resolvedPlan },
+          Metadata: s3Metadata,
         }),
-        { expiresIn: PRESIGNED_URL_TTL_SECONDS },
+        {
+          expiresIn: PRESIGNED_URL_TTL_SECONDS,
+          ...(resolvedPlaybookId
+            ? { unhoistableHeaders: new Set(['x-amz-meta-playbook-id']) }
+            : {}),
+        },
       );
     } catch (error) {
       this.logger.error('Failed to generate presigned URL', error);
@@ -606,6 +753,7 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
           videoUrl: `s3://${this.bucket}/${key}`,
           status: MeetingStatus.PENDING,
           userId: user.id,
+          ...(resolvedPlaybookId ? { playbookId: resolvedPlaybookId } : {}),
         },
       });
     } catch (error) {
@@ -676,6 +824,7 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
               userId: true,
               status: true,
               audioUrl: true,
+              scorecardResults: true,
               complianceScore: {
                 select: { score: true, notes: true },
               },
@@ -714,10 +863,15 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
             );
           const sameAudioUrl =
             !dto.audioUrl || existing.audioUrl === dto.audioUrl;
+          const sameScorecard =
+            dto.scorecardResults === undefined ||
+            JSON.stringify(existing.scorecardResults ?? null) ===
+              JSON.stringify(dto.scorecardResults);
           const isDuplicateDelivery =
             existing.status === MeetingStatus.COMPLETED &&
             targetStatus === MeetingStatus.COMPLETED &&
             sameAudioUrl &&
+            sameScorecard &&
             existing.complianceScore !== null &&
             Number(existing.complianceScore.score) === resolvedScore &&
             (existing.complianceScore.notes ?? null) === resolvedNotes &&
@@ -737,6 +891,12 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
             data: {
               status: targetStatus,
               ...(dto.audioUrl ? { audioUrl: dto.audioUrl } : {}),
+              ...(dto.scorecardResults !== undefined
+                ? {
+                    scorecardResults:
+                      dto.scorecardResults as unknown as Prisma.InputJsonValue,
+                  }
+                : {}),
             },
           });
 
@@ -797,6 +957,9 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
         notes: resolvedNotes,
         actionItems: serializedActionItems,
         ...(dto.audioUrl ? { audioUrl: dto.audioUrl } : {}),
+        ...(dto.scorecardResults !== undefined
+          ? { scorecardResults: dto.scorecardResults }
+          : {}),
       });
 
       // Disparo assíncrono e não-bloqueante de Outbound Webhooks da organização (CRM/Slack/Zapier).
@@ -829,5 +992,183 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
     }
 
     return { meetingId: dto.meetingId };
+  }
+
+  async generateFollowUpEmail(
+    id: string,
+    actor: AuthenticatedUser,
+    dto: GenerateFollowUpEmailDto,
+  ): Promise<FollowUpEmailResponse> {
+    const meeting = await this.prisma.meeting.findFirst({
+      where: { id, organizationId: actor.organizationId },
+      include: {
+        user: { select: { id: true, name: true, email: true } },
+        organization: { select: { name: true, plan: true } },
+        playbook: { select: { id: true, name: true, methodology: true } },
+        complianceScore: { select: { score: true, notes: true } },
+        actionItems: {
+          orderBy: { createdAt: 'asc' },
+          select: { type: true, description: true },
+        },
+      },
+    });
+
+    if (!meeting) {
+      throw new NotFoundException(`Meeting ${id} not found`);
+    }
+
+    if (actor.role !== UserRole.MANAGER && meeting.userId !== actor.id) {
+      throw new ForbiddenException(
+        'Você só tem permissão para gerar e-mails das próprias reuniões.',
+      );
+    }
+
+    if (meeting.status !== MeetingStatus.COMPLETED) {
+      throw new BadRequestException(
+        'O e-mail de follow-up só pode ser gerado após a conclusão da análise da reunião.',
+      );
+    }
+
+    const tone: FollowUpTone = dto.tone ?? 'CONSULTATIVE';
+    const cached = parseFollowUpEmail(meeting.followUpEmail);
+    if (!dto.regenerate && cached && cached.tone === tone) {
+      return {
+        ...cached,
+        cached: true,
+      };
+    }
+
+    const modelId =
+      meeting.organization.plan === 'ENTERPRISE'
+        ? this.bedrockModelEnterprise
+        : this.bedrockModelBasic;
+
+    const scorecard = parseScorecardResults(meeting.scorecardResults);
+    const actionItemsBlock =
+      meeting.actionItems.length > 0
+        ? meeting.actionItems
+            .map((item, idx) => `${idx + 1}. [${item.type}] ${item.description}`)
+            .join('\n')
+        : 'Nenhum item de ação registrado.';
+
+    const scorecardBlock =
+      scorecard && scorecard.length > 0
+        ? scorecard
+            .map(
+              (c) =>
+                `- ${c.title}: ${c.met ? 'Atendido' : 'Pendente'} (${c.score}/100)${c.evidence ? ` — ${c.evidence}` : ''}`,
+            )
+            .join('\n')
+        : 'Análise geral sem playbook específico.';
+
+    const prompt = [
+      'Você é um especialista sênior em vendas B2B e redação comercial em português do Brasil.',
+      'Gere um e-mail de follow-up pronto para envio ao cliente com base nos dados reais desta reunião.',
+      `Diretriz de tom (${tone}): ${TONE_INSTRUCTIONS[tone]}`,
+      '',
+      'Dados da reunião:',
+      `- Título: ${meeting.title}`,
+      `- Vendedor responsável: ${meeting.user.name} (${meeting.organization.name})`,
+      `- Score de conformidade: ${meeting.complianceScore ? Number(meeting.complianceScore.score) : 'N/A'}/100`,
+      `- Resumo / Notas da análise: ${meeting.complianceScore?.notes ?? 'Sem notas adicionais.'}`,
+      `- Playbook utilizado: ${meeting.playbook ? `${meeting.playbook.name} (${meeting.playbook.methodology})` : 'Nenhum'}`,
+      '',
+      'Itens de ação identificados:',
+      actionItemsBlock,
+      '',
+      'Highlights do scorecard:',
+      scorecardBlock,
+      '',
+      'Regras obrigatórias de saída:',
+      '1. Responda EXCLUSIVAMENTE com um JSON válido no formato: {"subject": "...", "body": "..."}',
+      '2. Não inclua markdown, explicações ou texto fora do JSON.',
+      '3. Escreva em português do Brasil natural, profissional e pronto para copiar e enviar.',
+      '4. Use quebras de linha (\\n) no campo "body" para separar saudação, resumo, próximos passos e assinatura.',
+    ].join('\n');
+
+    let rawText = '';
+    try {
+      const response = await this.bedrock.send(
+        new ConverseCommand({
+          modelId,
+          messages: [
+            {
+              role: 'user',
+              content: [{ text: prompt }],
+            },
+          ],
+          inferenceConfig: {
+            maxTokens: 1200,
+            temperature: 0.4,
+          },
+        }),
+      );
+
+      const contentBlocks = response.output?.message?.content ?? [];
+      rawText = contentBlocks
+        .map((block) => ('text' in block && typeof block.text === 'string' ? block.text : ''))
+        .join('')
+        .trim();
+    } catch (error) {
+      this.logger.error(
+        `Falha ao invocar Bedrock (${modelId}) para follow-up da reunião ${id}`,
+        error,
+      );
+      throw new InternalServerErrorException(
+        'Não foi possível gerar o e-mail de follow-up com a IA no momento.',
+      );
+    }
+
+    const parsed = this.extractEmailJson(rawText);
+    const stored: FollowUpEmailStored = {
+      tone,
+      subject: parsed.subject,
+      body: parsed.body,
+      generatedAt: new Date().toISOString(),
+    };
+
+    await this.prisma.meeting.update({
+      where: { id: meeting.id },
+      data: {
+        followUpEmail: stored as unknown as Prisma.InputJsonValue,
+      },
+    });
+
+    return {
+      ...stored,
+      cached: false,
+    };
+  }
+
+  private extractEmailJson(rawText: string): { subject: string; body: string } {
+    const cleaned = rawText
+      .replace(/^```(?:json)?\s*/i, '')
+      .replace(/\s*```$/i, '')
+      .trim();
+
+    const start = cleaned.indexOf('{');
+    const end = cleaned.lastIndexOf('}');
+    const candidate =
+      start >= 0 && end > start ? cleaned.slice(start, end + 1) : cleaned;
+
+    try {
+      const parsed = JSON.parse(candidate) as Record<string, unknown>;
+      const subject =
+        typeof parsed.subject === 'string' ? parsed.subject.trim() : '';
+      const body = typeof parsed.body === 'string' ? parsed.body.trim() : '';
+
+      if (!subject || !body) {
+        throw new Error('Campos subject ou body vazios');
+      }
+
+      return { subject, body };
+    } catch {
+      this.logger.warn(
+        'Resposta do Bedrock para follow-up não retornou JSON válido.',
+      );
+      throw new InternalServerErrorException(
+        'A IA retornou um formato inesperado ao gerar o e-mail de follow-up.',
+      );
+    }
   }
 }

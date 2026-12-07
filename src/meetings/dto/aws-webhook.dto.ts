@@ -1,7 +1,9 @@
 import { ActionItemType, MeetingStatus } from '@prisma/client';
+import { Type } from 'class-transformer';
 import {
   ArrayMaxSize,
   IsArray,
+  IsBoolean,
   IsEnum,
   IsIn,
   IsNotEmpty,
@@ -12,6 +14,7 @@ import {
   Max,
   MaxLength,
   Min,
+  ValidateNested,
 } from 'class-validator';
 
 export const MEETING_ANALYSIS_TYPES = [
@@ -30,6 +33,41 @@ export class ActionItemPayloadDto {
   @IsNotEmpty()
   @MaxLength(2000)
   description: string;
+}
+
+export class ScorecardCriterionResultDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(100)
+  criterionId: string;
+
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(160)
+  title: string;
+
+  @IsNumber()
+  @Min(1)
+  @Max(5)
+  weight: number;
+
+  @IsBoolean()
+  met: boolean;
+
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0)
+  @Max(100)
+  score: number;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(1000)
+  evidence?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(1000)
+  coachingTip?: string;
 }
 
 export class AwsWebhookDto {
@@ -74,4 +112,11 @@ export class AwsWebhookDto {
   @IsArray()
   @ArrayMaxSize(200)
   actionItems: Array<string | ActionItemPayloadDto>;
+
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(30)
+  @ValidateNested({ each: true })
+  @Type(() => ScorecardCriterionResultDto)
+  scorecardResults?: ScorecardCriterionResultDto[];
 }

@@ -10,7 +10,10 @@ import {
 import { ActionItemType, MeetingStatus, UserRole } from '@prisma/client';
 import type { Server, Socket } from 'socket.io';
 import type { JwtPayload } from '../auth/auth.constants.js';
-import type { MeetingAnalysisType } from './dto/aws-webhook.dto.js';
+import type {
+  MeetingAnalysisType,
+  ScorecardCriterionResultDto,
+} from './dto/aws-webhook.dto.js';
 
 export interface AnalyzedActionItemPayload {
   type: ActionItemType;
@@ -25,6 +28,7 @@ export interface MeetingAnalyzedEvent {
   notes: string | null;
   actionItems: AnalyzedActionItemPayload[];
   audioUrl?: string;
+  scorecardResults?: ScorecardCriterionResultDto[];
 }
 
 interface SocketData {

@@ -23,7 +23,9 @@ import {
   CreateUploadUrlDto,
   UploadUrlResponse,
 } from './dto/create-upload-url.dto.js';
+import { GenerateFollowUpEmailDto } from './dto/follow-up-email.dto.js';
 import {
+  type FollowUpEmailResponse,
   type MeetingDetailResponse,
   MeetingsService,
   type PaginatedMeetingsResponse,
@@ -104,6 +106,18 @@ export class MeetingsController {
     @Param('id', ParseUUIDPipe) id: string,
   ): Promise<ReprocessMeetingResponse> {
     return this.meetingsService.reprocessById(id, req.user);
+  }
+
+  @Post(':id/follow-up-email')
+  @HttpCode(HttpStatus.OK)
+  @UseGuards(ThrottlerGuard, JwtAuthGuard)
+  @Throttle({ default: { limit: 10, ttl: 60000 } })
+  generateFollowUpEmail(
+    @Req() req: AuthenticatedRequest,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: GenerateFollowUpEmailDto,
+  ): Promise<FollowUpEmailResponse> {
+    return this.meetingsService.generateFollowUpEmail(id, req.user, dto);
   }
 
   @Post('upload-url')

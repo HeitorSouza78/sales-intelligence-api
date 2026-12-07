@@ -7,6 +7,7 @@ import { AuthModule } from './auth/auth.module.js';
 import { IntegrationsModule } from './integrations/integrations.module.js';
 import { MeetingsModule } from './meetings/meetings.module.js';
 import { OrganizationsModule } from './organizations/organizations.module.js';
+import { PlaybooksModule } from './playbooks/playbooks.module.js';
 import { PrismaModule } from './prisma/prisma.module.js';
 
 @Module({
@@ -17,6 +18,7 @@ import { PrismaModule } from './prisma/prisma.module.js';
     AuthModule,
     OrganizationsModule,
     IntegrationsModule,
+    PlaybooksModule,
     MeetingsModule,
   ],
   controllers: [AppController],
