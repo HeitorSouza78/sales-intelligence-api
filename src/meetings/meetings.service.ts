@@ -28,6 +28,8 @@ import {
 import { ConfigService } from '@nestjs/config';
 import {
   ActionItemType,
+  BotStatus,
+  MeetingSource,
   MeetingStatus,
   Prisma,
   UserRole,
@@ -70,6 +72,9 @@ export interface MeetingListItem {
   id: string;
   title: string;
   status: MeetingStatus;
+  source: MeetingSource;
+  botStatus: BotStatus | null;
+  scheduledAt: Date;
   createdAt: Date;
   complianceScore: number | null;
   meetingType: string | null;
@@ -127,6 +132,9 @@ export interface MeetingDetailResponse {
   videoUrl: string;
   audioUrl: string | null;
   status: MeetingStatus;
+  source: MeetingSource;
+  botStatus: BotStatus | null;
+  externalMeetingUrl: string | null;
   userId: string;
   owner: MeetingOwnerSummary;
   playbook: MeetingPlaybookSummary | null;
@@ -359,6 +367,9 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
         id: true,
         title: true,
         status: true,
+        source: true,
+        botStatus: true,
+        scheduledAt: true,
         createdAt: true,
         user: {
           select: {
@@ -387,6 +398,9 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
       id: row.id,
       title: row.title,
       status: row.status,
+      source: row.source ?? MeetingSource.MANUAL_UPLOAD,
+      botStatus: row.botStatus ?? null,
+      scheduledAt: row.scheduledAt ?? row.createdAt,
       createdAt: row.createdAt,
       complianceScore:
         row.complianceScore !== null ? Number(row.complianceScore.score) : null,
@@ -586,6 +600,9 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
       videoUrl: signedVideoUrl,
       audioUrl: meeting.audioUrl,
       status: meeting.status,
+      source: meeting.source ?? MeetingSource.MANUAL_UPLOAD,
+      botStatus: meeting.botStatus ?? null,
+      externalMeetingUrl: meeting.externalMeetingUrl ?? null,
       userId: meeting.userId,
       owner: meeting.user,
       playbook: meeting.playbook

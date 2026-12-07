@@ -10,5 +10,6 @@ import { WebhookSecretGuard } from './webhook-secret.guard.js';
   imports: [AuthModule, IntegrationsModule], // AuthModule p/ WS handshake; IntegrationsModule p/ Outbound Webhooks
   controllers: [MeetingsController],
   providers: [MeetingsService, MeetingsGateway, WebhookSecretGuard],
+  exports: [MeetingsGateway],
 })
 export class MeetingsModule { }

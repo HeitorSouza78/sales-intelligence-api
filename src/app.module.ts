@@ -4,6 +4,7 @@ import { ThrottlerModule } from '@nestjs/throttler';
 import { AppController } from './app.controller.js';
 import { AppService } from './app.service.js';
 import { AuthModule } from './auth/auth.module.js';
+import { CaptureModule } from './capture/capture.module.js';
 import { CoachingModule } from './coaching/coaching.module.js';
 import { IntegrationsModule } from './integrations/integrations.module.js';
 import { MeetingsModule } from './meetings/meetings.module.js';
@@ -22,6 +23,7 @@ import { PrismaModule } from './prisma/prisma.module.js';
     PlaybooksModule,
     CoachingModule,
     MeetingsModule,
+    CaptureModule,
   ],
   controllers: [AppController],
   providers: [AppService],

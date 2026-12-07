@@ -7,7 +7,12 @@ import {
   WebSocketGateway,
   WebSocketServer,
 } from '@nestjs/websockets';
-import { ActionItemType, MeetingStatus, UserRole } from '@prisma/client';
+import {
+  ActionItemType,
+  BotStatus,
+  MeetingStatus,
+  UserRole,
+} from '@prisma/client';
 import type { Server, Socket } from 'socket.io';
 import type { JwtPayload } from '../auth/auth.constants.js';
 import type {
@@ -34,6 +39,12 @@ export interface MeetingAnalyzedEvent {
   scorecardResults?: ScorecardCriterionResultDto[];
   objections?: ObjectionItemDto[];
   transcriptSegments?: TranscriptSegmentDto[];
+}
+
+export interface MeetingBotStatusEvent {
+  meetingId: string;
+  botStatus: BotStatus;
+  status: MeetingStatus;
 }
 
 interface SocketData {
@@ -163,6 +174,18 @@ export class MeetingsGateway
     this.server.to(targets).emit('meeting.analyzed', payload);
     this.logger.log(
       `Evento 'meeting.analyzed' emitido para userId=${ownerUserId} orgId=${organizationId} meetingId=${payload.meetingId}`,
+    );
+  }
+
+  emitBotStatus(
+    ownerUserId: string,
+    organizationId: string,
+    payload: MeetingBotStatusEvent,
+  ): void {
+    const targets = [userRoom(ownerUserId), orgManagersRoom(organizationId)];
+    this.server.to(targets).emit('meeting.bot_status', payload);
+    this.logger.log(
+      `Evento 'meeting.bot_status' emitido para userId=${ownerUserId} orgId=${organizationId} meetingId=${payload.meetingId} botStatus=${payload.botStatus}`,
     );
   }
 }

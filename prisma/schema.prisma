@@ -32,6 +32,23 @@ enum ActionItemType {
   BUDGET // orçamento mencionado
 }
 
+enum MeetingSource {
+  MANUAL_UPLOAD
+  BOT_MEET
+  BOT_ZOOM
+  BOT_TEAMS
+  EXTERNAL_URL
+}
+
+enum BotStatus {
+  SCHEDULED
+  JOINING
+  IN_CALL
+  PROCESSING_RECORDING
+  COMPLETED
+  FAILED
+}
+
 // ─── Models ──────────────────────────────────────────────
 
 model Organization {
@@ -41,11 +58,12 @@ model Organization {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  users            User[]
-  meetings         Meeting[]
-  webhookEndpoints WebhookEndpoint[]
-  invites          OrganizationInvite[]
-  playbooks        Playbook[]
+  users               User[]
+  meetings            Meeting[]
+  webhookEndpoints    WebhookEndpoint[]
+  invites             OrganizationInvite[]
+  playbooks           Playbook[]
+  calendarConnections CalendarConnection[]
 
   @@map("organizations")
 }
@@ -99,10 +117,11 @@ model User {
   createdAt        DateTime @default(now())
   updatedAt        DateTime @updatedAt
 
-  organization     Organization         @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  meetings         Meeting[]
-  webhookEndpoints WebhookEndpoint[]
-  sentInvites      OrganizationInvite[] @relation("SentOrganizationInvites")
+  organization       Organization         @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  meetings           Meeting[]
+  webhookEndpoints   WebhookEndpoint[]
+  sentInvites        OrganizationInvite[] @relation("SentOrganizationInvites")
+  calendarConnection CalendarConnection?
 
   @@index([organizationId])
   @@map("users")
@@ -116,8 +135,12 @@ model Meeting {
   scheduledAt      DateTime // data da reunião
   videoUrl         String // URL do vídeo original no S3
   audioUrl         String? // URL do áudio extraído (preenchido após o processamento)
-  status           MeetingStatus @default(PENDING)
-  userId           String        @db.Uuid
+  status             MeetingStatus @default(PENDING)
+  source             MeetingSource @default(MANUAL_UPLOAD)
+  externalMeetingUrl String? // link original do Google Meet / Zoom / Teams ou URL MP4
+  externalBotId      String?       @unique // ID do bot no provedor (ex.: Recall.ai)
+  botStatus          BotStatus? // ciclo de vida do bot gravador
+  userId             String        @db.Uuid
   scorecardResults   Json? // resultados critério por critério do Playbook
   followUpEmail      Json? // cache do e-mail de follow-up gerado por IA ({ tone, subject, body, generatedAt })
   transcriptSegments Json? // segmentos sincronizados [{ startSeconds, endSeconds, speaker?, text }]
@@ -136,6 +159,29 @@ model Meeting {
   @@index([userId])
   @@index([status])
   @@map("meetings")
+}
+
+model CalendarConnection {
+  id                String    @id @default(uuid()) @db.Uuid
+  userId            String    @unique @db.Uuid
+  organizationId    String    @db.Uuid
+  provider          String    @default("GOOGLE")
+  email             String
+  accessTokenEnc    String // criptografado com AES-256-GCM (enc:v1:...)
+  refreshTokenEnc   String // criptografado com AES-256-GCM (enc:v1:...)
+  expiresAt         DateTime
+  autoJoinMode      String    @default("EXTERNAL_ONLY") // ALL_WITH_LINK | EXTERNAL_ONLY | MANUAL
+  defaultPlaybookId String?   @db.Uuid
+  isActive          Boolean   @default(true)
+  lastSyncedAt      DateTime?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, isActive])
+  @@map("calendar_connections")
 }
 
 model ComplianceScore {
