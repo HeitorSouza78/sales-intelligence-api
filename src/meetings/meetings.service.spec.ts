@@ -16,6 +16,7 @@ import { JwtService } from '@nestjs/jwt';
 import { ActionItemType, MeetingStatus, Plan, UserRole } from '@prisma/client';
 import { vi } from 'vitest';
 import type { AuthenticatedUser } from '../auth/jwt-auth.guard.js';
+import { WebhookOutboxWorker } from '../integrations/webhook-outbox.worker.js';
 import { WebhooksService } from '../integrations/webhooks.service.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { CreateUploadUrlDto } from './dto/create-upload-url.dto.js';
@@ -207,10 +208,14 @@ describe('MeetingsService & MeetingsGateway (Multi-Tenant Organization + RBAC)',
       }),
     } as unknown as ConfigService;
 
-    const dispatchForMeetingMock = vi.fn().mockResolvedValue(undefined);
+    const enqueueForMeetingInTransactionMock = vi.fn().mockResolvedValue(1);
     const webhooksService = {
-      dispatchForMeeting: dispatchForMeetingMock,
+      enqueueForMeetingInTransaction: enqueueForMeetingInTransactionMock,
     } as unknown as WebhooksService;
+    const triggerSoonMock = vi.fn();
+    const webhookOutboxWorker = {
+      triggerSoon: triggerSoonMock,
+    } as unknown as WebhookOutboxWorker;
 
     const service = new MeetingsService(
       prisma,
@@ -218,6 +223,7 @@ describe('MeetingsService & MeetingsGateway (Multi-Tenant Organization + RBAC)',
       config,
       webhooksService,
       bedrockClient,
+      webhookOutboxWorker,
     );
     return {
       service,
@@ -236,7 +242,8 @@ describe('MeetingsService & MeetingsGateway (Multi-Tenant Organization + RBAC)',
       serverTo,
       roomEmit,
       serverEmit,
-      dispatchForMeetingMock,
+      enqueueForMeetingInTransactionMock,
+      triggerSoonMock,
     };
   };
 
@@ -314,13 +321,15 @@ describe('MeetingsService & MeetingsGateway (Multi-Tenant Organization + RBAC)',
     expect(meetingDeleteMock).not.toHaveBeenCalled();
   });
 
-  it('webhook salva, emite para sala do dono + gestores da organização e dispara webhooks da organização', async () => {
+  it('webhook salva, emite para sala do dono + gestores da organização e enfileira webhooks no Outbox da organização', async () => {
     const {
       service,
+      tx,
       serverTo,
       roomEmit,
       serverEmit,
-      dispatchForMeetingMock,
+      enqueueForMeetingInTransactionMock,
+      triggerSoonMock,
     } = createService();
 
     const result = await service.processAwsWebhook({
@@ -345,10 +354,12 @@ describe('MeetingsService & MeetingsGateway (Multi-Tenant Organization + RBAC)',
         complianceScore: 90,
       }),
     );
-    expect(dispatchForMeetingMock).toHaveBeenCalledWith(
+    expect(enqueueForMeetingInTransactionMock).toHaveBeenCalledWith(
+      tx,
       ORG_A,
       expect.objectContaining({ id: MEETING_ID, complianceScore: 90 }),
     );
+    expect(triggerSoonMock).toHaveBeenCalledTimes(1);
   });
 
   it('webhook rejeita audioUrl que aponta para arquivo de outro tenant', async () => {
@@ -421,8 +432,14 @@ describe('MeetingsService & MeetingsGateway (Multi-Tenant Organization + RBAC)',
     ).rejects.toThrow(UnauthorizedException);
   });
 
-  it('idempotência (at-least-once SQS): entrega duplicada não duplica actionItems nem re-dispara webhooks', async () => {
-    const { service, tx, roomEmit, dispatchForMeetingMock } = createService();
+  it('idempotência (at-least-once SQS): entrega duplicada não duplica actionItems nem re-enfileira webhooks', async () => {
+    const {
+      service,
+      tx,
+      roomEmit,
+      enqueueForMeetingInTransactionMock,
+      triggerSoonMock,
+    } = createService();
 
     const payload = {
       meetingId: MEETING_ID,
@@ -460,7 +477,8 @@ describe('MeetingsService & MeetingsGateway (Multi-Tenant Organization + RBAC)',
 
     expect(tx.actionItem.createMany).toHaveBeenCalledTimes(1);
     expect(roomEmit).toHaveBeenCalledTimes(1);
-    expect(dispatchForMeetingMock).toHaveBeenCalledTimes(1);
+    expect(enqueueForMeetingInTransactionMock).toHaveBeenCalledTimes(1);
+    expect(triggerSoonMock).toHaveBeenCalledTimes(1);
   });
 
   it('markStalePendingMeetings marca reuniões PENDING > 30 min como FAILED', async () => {
@@ -603,11 +621,14 @@ describe('MeetingsService & MeetingsGateway (Multi-Tenant Organization + RBAC)',
     expect(roomEmit).not.toHaveBeenCalled();
   });
 
-  it('outbound webhooks: erro de rede no disparo externo não falha o webhook da AWS', async () => {
-    const { service, dispatchForMeetingMock } = createService();
-    dispatchForMeetingMock.mockRejectedValueOnce(
-      new Error('Simulated network failure'),
-    );
+  it('transactional outbox: enfileira webhooks na mesma transação do COMPLETED, dispara triggerSoon e não enfileira se transação falhar', async () => {
+    const {
+      service,
+      tx,
+      prisma,
+      enqueueForMeetingInTransactionMock,
+      triggerSoonMock,
+    } = createService();
 
     const res = await service.processAwsWebhook({
       meetingId: MEETING_ID,
@@ -620,7 +641,31 @@ describe('MeetingsService & MeetingsGateway (Multi-Tenant Organization + RBAC)',
     });
 
     expect(res).toEqual({ meetingId: MEETING_ID });
-    expect(dispatchForMeetingMock).toHaveBeenCalledTimes(1);
+    expect(enqueueForMeetingInTransactionMock).toHaveBeenCalledTimes(1);
+    expect(enqueueForMeetingInTransactionMock).toHaveBeenCalledWith(
+      tx,
+      ORG_A,
+      expect.objectContaining({
+        id: MEETING_ID,
+        complianceScore: 62,
+      }),
+    );
+    expect(triggerSoonMock).toHaveBeenCalledTimes(1);
+
+    // Se a transação falhar, triggerSoon NÃO é chamado
+    triggerSoonMock.mockClear();
+    (prisma.$transaction as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
+      new Error('Tx rollback'),
+    );
+    await expect(
+      service.processAwsWebhook({
+        meetingId: MEETING_ID,
+        status: MeetingStatus.COMPLETED,
+        complianceScore: 80,
+        actionItems: [],
+      }),
+    ).rejects.toThrow();
+    expect(triggerSoonMock).not.toHaveBeenCalled();
   });
 
   it('createUploadUrl inclui x-amz-meta-playbook-id em requiredHeaders e persiste playbookId quando informado', async () => {

@@ -1,12 +1,22 @@
-import { NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  type ExecutionContext,
+  ForbiddenException,
+  NotFoundException,
+} from '@nestjs/common';
+import { Reflector } from '@nestjs/core';
+import { UserRole, WebhookDeliveryStatus } from '@prisma/client';
 import { createHmac } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
+import { RolesGuard } from '../auth/roles.guard.js';
 import type { PrismaService } from '../prisma/prisma.service.js';
 import {
   ENCRYPTED_SECRET_PREFIX,
   encryptWebhookSecret,
   parseEncryptionKey,
 } from './secret-crypto.js';
+import { WebhookOutboxWorker } from './webhook-outbox.worker.js';
+import { WebhooksController } from './webhooks.controller.js';
 import {
   maskWebhookSecret,
   signWebhookPayload,
@@ -299,5 +309,129 @@ describe('WebhooksService', () => {
     expect(result400.statusCode).toBe(400);
     expect(fetch4xx).toHaveBeenCalledTimes(1);
     expect(deliveryCreate).toHaveBeenCalledTimes(2);
+  });
+
+  it('observabilidade & retry manual: filtra entregas por organizationId, reseta DEAD_LETTER para PENDING e bloqueia DELIVERED / cross-org / SELLER (403)', async () => {
+    const DELIVERY_ID = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+    const deliveryFindMany = vi.fn().mockResolvedValue([
+      {
+        id: DELIVERY_ID,
+        event: 'MEETING_COMPLETED',
+        status: WebhookDeliveryStatus.DEAD_LETTER,
+        attemptCount: 5,
+        maxAttempts: 5,
+        statusCode: 502,
+        errorMessage: 'HTTP 502 Bad Gateway',
+        nextAttemptAt: new Date('2026-12-07T10:00:00Z'),
+        deliveredAt: null,
+        createdAt: new Date('2026-12-07T09:00:00Z'),
+        webhook: {
+          id: WEBHOOK_ID,
+          name: 'CRM',
+          url: 'https://crm.example.com/hook',
+        },
+        meeting: { id: MEETING_ID, title: 'Demo Acme' },
+      },
+    ]);
+    const deliveryCount = vi
+      .fn()
+      .mockResolvedValueOnce(12)
+      .mockResolvedValueOnce(2)
+      .mockResolvedValueOnce(1);
+    const deliveryFindFirst = vi.fn();
+    const deliveryUpdate = vi.fn().mockResolvedValue({
+      id: DELIVERY_ID,
+      event: 'MEETING_COMPLETED',
+      status: WebhookDeliveryStatus.PENDING,
+      attemptCount: 0,
+      maxAttempts: 5,
+      statusCode: 502,
+      errorMessage: null,
+      nextAttemptAt: new Date(),
+      deliveredAt: null,
+      createdAt: new Date('2026-12-07T09:00:00Z'),
+      webhook: {
+        id: WEBHOOK_ID,
+        name: 'CRM',
+        url: 'https://crm.example.com/hook',
+      },
+      meeting: { id: MEETING_ID, title: 'Demo Acme' },
+    });
+
+    const prisma = {
+      webhookDelivery: {
+        findMany: deliveryFindMany,
+        count: deliveryCount,
+        findFirst: deliveryFindFirst,
+        update: deliveryUpdate,
+      },
+    } as unknown as PrismaService;
+
+    const triggerSoonMock = vi.fn();
+    const workerMock = {
+      triggerSoon: triggerSoonMock,
+    } as unknown as WebhookOutboxWorker;
+
+    const service = new WebhooksService(
+      prisma,
+      undefined,
+      { encryptionKey: TEST_ENCRYPTION_KEY_HEX },
+      workerMock,
+    );
+
+    const list = await service.listDeliveries(ORG_A, { limit: 20 });
+    expect(list.items).toHaveLength(1);
+    expect(list.summary).toEqual({
+      deliveredLast24h: 12,
+      pendingOrRetrying: 2,
+      deadLetter: 1,
+    });
+    expect(deliveryFindMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({ organizationId: ORG_A }),
+      }),
+    );
+
+    // Retry em DEAD_LETTER -> reseta para PENDING e aciona triggerSoon
+    deliveryFindFirst.mockResolvedValueOnce({
+      id: DELIVERY_ID,
+      status: WebhookDeliveryStatus.DEAD_LETTER,
+    });
+    const retried = await service.retryDelivery(ORG_A, DELIVERY_ID);
+    expect(retried.status).toBe(WebhookDeliveryStatus.PENDING);
+    expect(retried.attemptCount).toBe(0);
+    expect(triggerSoonMock).toHaveBeenCalledTimes(1);
+
+    // Retry em DELIVERED -> 400 BadRequestException
+    deliveryFindFirst.mockResolvedValueOnce({
+      id: DELIVERY_ID,
+      status: WebhookDeliveryStatus.DELIVERED,
+    });
+    await expect(service.retryDelivery(ORG_A, DELIVERY_ID)).rejects.toThrow(
+      BadRequestException,
+    );
+
+    // Cross-org -> 404 NotFoundException
+    deliveryFindFirst.mockResolvedValueOnce(null);
+    await expect(service.retryDelivery(ORG_B, DELIVERY_ID)).rejects.toThrow(
+      NotFoundException,
+    );
+
+    // RBAC: SELLER recebe 403 Forbidden no WebhooksController
+    const guard = new RolesGuard(new Reflector());
+    const handler = Object.getOwnPropertyDescriptor(
+      WebhooksController.prototype,
+      'listDeliveries',
+    )?.value as object;
+    const ctxSeller = {
+      getHandler: () => handler,
+      getClass: () => WebhooksController,
+      switchToHttp: () => ({
+        getRequest: () => ({
+          user: { id: USER_A, organizationId: ORG_A, role: UserRole.SELLER },
+        }),
+      }),
+    } as unknown as ExecutionContext;
+    expect(() => guard.canActivate(ctxSeller)).toThrow(ForbiddenException);
   });
 });

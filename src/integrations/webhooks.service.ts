@@ -1,6 +1,13 @@
-import { Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
+import {
+  BadRequestException,
+  Injectable,
+  Logger,
+  NotFoundException,
+  Optional,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { createHmac, randomBytes } from 'node:crypto';
+import { Prisma, WebhookDeliveryStatus } from '@prisma/client';
+import { randomBytes } from 'node:crypto';
 import { PrismaService } from '../prisma/prisma.service.js';
 import {
   CreateWebhookDto,
@@ -12,8 +19,10 @@ import {
   encryptWebhookSecret,
   isEncryptedWebhookSecret,
   parseEncryptionKey,
+  signWebhookPayload,
 } from './secret-crypto.js';
 import { assertSafeWebhookUrl, type DnsLookupFn } from './ssrf-guard.js';
+import { WebhookOutboxWorker } from './webhook-outbox.worker.js';
 
 export interface MeetingWebhookPayloadData {
   id: string;
@@ -65,6 +74,40 @@ export interface WebhookDeliveryResult {
   durationMs: number;
 }
 
+export interface OutboxDeliveryListItem {
+  id: string;
+  eventType: string;
+  status: WebhookDeliveryStatus;
+  attemptCount: number;
+  maxAttempts: number;
+  lastHttpStatus: number | null;
+  lastError: string | null;
+  nextAttemptAt: Date;
+  deliveredAt: Date | null;
+  createdAt: Date;
+  endpoint: {
+    id: string;
+    name: string;
+    url: string;
+    description: string;
+  };
+  meeting: {
+    id: string;
+    title: string;
+  } | null;
+}
+
+export interface OutboxDeliverySummary {
+  deliveredLast24h: number;
+  pendingOrRetrying: number;
+  deadLetter: number;
+}
+
+export interface WebhookDeliveriesListResponse {
+  items: OutboxDeliveryListItem[];
+  summary: OutboxDeliverySummary;
+}
+
 export interface WebhooksServiceOptions {
   fetchFn?: typeof fetch;
   lookupFn?: DnsLookupFn;
@@ -86,16 +129,7 @@ export function maskWebhookSecret(secret: string): string {
   return `whsec_...${suffix}`;
 }
 
-export function signWebhookPayload(
-  secret: string,
-  timestamp: number,
-  rawBody: string,
-): string {
-  const digest = createHmac('sha256', secret)
-    .update(`${timestamp}.${rawBody}`)
-    .digest('hex');
-  return `sha256=${digest}`;
-}
+export { signWebhookPayload };
 
 function truncateErrorMessage(message: string | null | undefined): string | null {
   if (!message) return null;
@@ -123,6 +157,7 @@ export class WebhooksService {
     private readonly prisma: PrismaService,
     @Optional() config?: ConfigService,
     @Optional() options?: WebhooksServiceOptions,
+    @Optional() private readonly outboxWorker?: WebhookOutboxWorker,
   ) {
     this.fetchFn = options?.fetchFn ?? globalThis.fetch.bind(globalThis);
     this.lookupFn = options?.lookupFn;
@@ -313,7 +348,286 @@ export class WebhooksService {
       },
     };
 
-    return this.deliverToEndpoint(endpoint, 'WEBHOOK_TEST', null, payload);
+    return this.deliverToEndpoint(
+      endpoint,
+      organizationId,
+      'WEBHOOK_TEST',
+      null,
+      payload,
+    );
+  }
+
+  /**
+   * Transactional Outbox: enfileira entregas na tabela `webhook_deliveries`
+   * DENTRO da mesma transação Prisma que marca a reunião como COMPLETED.
+   */
+  async enqueueForMeetingInTransaction(
+    tx: Prisma.TransactionClient,
+    organizationId: string,
+    meeting: MeetingWebhookPayloadData,
+  ): Promise<number> {
+    const endpoints = await tx.webhookEndpoint.findMany({
+      where: {
+        organizationId,
+        isActive: true,
+      },
+      select: {
+        id: true,
+        events: true,
+        complianceThreshold: true,
+      },
+    });
+
+    if (endpoints.length === 0) return 0;
+
+    const now = new Date();
+    const eventTimestamp = now.toISOString();
+    const rows: Prisma.WebhookDeliveryCreateManyInput[] = [];
+
+    for (const endpoint of endpoints) {
+      if (endpoint.events.includes('MEETING_COMPLETED')) {
+        const payload = {
+          event: 'MEETING_COMPLETED',
+          timestamp: eventTimestamp,
+          meeting,
+        };
+        rows.push({
+          organizationId,
+          webhookId: endpoint.id,
+          meetingId: meeting.id,
+          event: 'MEETING_COMPLETED',
+          idempotencyKey: `meeting:${meeting.id}:endpoint:${endpoint.id}:MEETING_COMPLETED`,
+          payload: payload as unknown as Prisma.InputJsonValue,
+          status: WebhookDeliveryStatus.PENDING,
+          attemptCount: 0,
+          maxAttempts: 5,
+          nextAttemptAt: now,
+        });
+      }
+
+      if (
+        endpoint.events.includes('LOW_COMPLIANCE_ALERT') &&
+        meeting.complianceScore !== null &&
+        meeting.complianceScore < endpoint.complianceThreshold
+      ) {
+        const payload = {
+          event: 'LOW_COMPLIANCE_ALERT',
+          timestamp: eventTimestamp,
+          threshold: endpoint.complianceThreshold,
+          meeting,
+        };
+        rows.push({
+          organizationId,
+          webhookId: endpoint.id,
+          meetingId: meeting.id,
+          event: 'LOW_COMPLIANCE_ALERT',
+          idempotencyKey: `meeting:${meeting.id}:endpoint:${endpoint.id}:LOW_COMPLIANCE_ALERT`,
+          payload: payload as unknown as Prisma.InputJsonValue,
+          status: WebhookDeliveryStatus.PENDING,
+          attemptCount: 0,
+          maxAttempts: 5,
+          nextAttemptAt: now,
+        });
+      }
+    }
+
+    if (rows.length === 0) return 0;
+
+    const created = await tx.webhookDelivery.createMany({
+      data: rows,
+      skipDuplicates: true,
+    });
+    return created.count;
+  }
+
+  async listDeliveries(
+    organizationId: string,
+    options?: {
+      endpointId?: string;
+      status?: WebhookDeliveryStatus;
+      limit?: number;
+    },
+  ): Promise<WebhookDeliveriesListResponse> {
+    const safeLimit = Math.min(100, Math.max(1, options?.limit ?? 20));
+    const last24h = new Date(Date.now() - 24 * 60 * 60 * 1000);
+
+    const [rows, deliveredLast24h, pendingOrRetrying, deadLetter] =
+      await Promise.all([
+        this.prisma.webhookDelivery.findMany({
+          where: {
+            organizationId,
+            ...(options?.endpointId ? { webhookId: options.endpointId } : {}),
+            ...(options?.status ? { status: options.status } : {}),
+          },
+          orderBy: { createdAt: 'desc' },
+          take: safeLimit,
+          select: {
+            id: true,
+            event: true,
+            status: true,
+            attemptCount: true,
+            maxAttempts: true,
+            statusCode: true,
+            errorMessage: true,
+            nextAttemptAt: true,
+            deliveredAt: true,
+            createdAt: true,
+            webhook: {
+              select: {
+                id: true,
+                name: true,
+                url: true,
+              },
+            },
+            meeting: {
+              select: {
+                id: true,
+                title: true,
+              },
+            },
+          },
+        }),
+        this.prisma.webhookDelivery.count({
+          where: {
+            organizationId,
+            status: WebhookDeliveryStatus.DELIVERED,
+            deliveredAt: { gte: last24h },
+          },
+        }),
+        this.prisma.webhookDelivery.count({
+          where: {
+            organizationId,
+            status: {
+              in: [
+                WebhookDeliveryStatus.PENDING,
+                WebhookDeliveryStatus.PROCESSING,
+                WebhookDeliveryStatus.RETRYING,
+              ],
+            },
+          },
+        }),
+        this.prisma.webhookDelivery.count({
+          where: {
+            organizationId,
+            status: WebhookDeliveryStatus.DEAD_LETTER,
+          },
+        }),
+      ]);
+
+    const items: OutboxDeliveryListItem[] = rows.map((row) => ({
+      id: row.id,
+      eventType: row.event,
+      status: row.status,
+      attemptCount: row.attemptCount,
+      maxAttempts: row.maxAttempts,
+      lastHttpStatus: row.statusCode,
+      lastError: row.errorMessage,
+      nextAttemptAt: row.nextAttemptAt,
+      deliveredAt: row.deliveredAt,
+      createdAt: row.createdAt,
+      endpoint: {
+        id: row.webhook.id,
+        name: row.webhook.name,
+        url: row.webhook.url,
+        description: row.webhook.name,
+      },
+      meeting: row.meeting
+        ? { id: row.meeting.id, title: row.meeting.title }
+        : null,
+    }));
+
+    return {
+      items,
+      summary: {
+        deliveredLast24h,
+        pendingOrRetrying,
+        deadLetter,
+      },
+    };
+  }
+
+  async retryDelivery(
+    organizationId: string,
+    deliveryId: string,
+  ): Promise<OutboxDeliveryListItem> {
+    const existing = await this.prisma.webhookDelivery.findFirst({
+      where: { id: deliveryId, organizationId },
+      select: { id: true, status: true },
+    });
+
+    if (!existing) {
+      throw new NotFoundException('Entrega de webhook não encontrada.');
+    }
+
+    if (
+      existing.status !== WebhookDeliveryStatus.DEAD_LETTER &&
+      existing.status !== WebhookDeliveryStatus.RETRYING
+    ) {
+      throw new BadRequestException(
+        'Apenas entregas com falha definitiva (DEAD_LETTER) ou em retentativa (RETRYING) podem ser reenviadas.',
+      );
+    }
+
+    const updated = await this.prisma.webhookDelivery.update({
+      where: { id: existing.id },
+      data: {
+        status: WebhookDeliveryStatus.PENDING,
+        attemptCount: 0,
+        nextAttemptAt: new Date(),
+        errorMessage: null,
+        lockedAt: null,
+        success: false,
+      },
+      select: {
+        id: true,
+        event: true,
+        status: true,
+        attemptCount: true,
+        maxAttempts: true,
+        statusCode: true,
+        errorMessage: true,
+        nextAttemptAt: true,
+        deliveredAt: true,
+        createdAt: true,
+        webhook: {
+          select: {
+            id: true,
+            name: true,
+            url: true,
+          },
+        },
+        meeting: {
+          select: {
+            id: true,
+            title: true,
+          },
+        },
+      },
+    });
+
+    this.outboxWorker?.triggerSoon();
+
+    return {
+      id: updated.id,
+      eventType: updated.event,
+      status: updated.status,
+      attemptCount: updated.attemptCount,
+      maxAttempts: updated.maxAttempts,
+      lastHttpStatus: updated.statusCode,
+      lastError: updated.errorMessage,
+      nextAttemptAt: updated.nextAttemptAt,
+      deliveredAt: updated.deliveredAt,
+      createdAt: updated.createdAt,
+      endpoint: {
+        id: updated.webhook.id,
+        name: updated.webhook.name,
+        url: updated.webhook.url,
+        description: updated.webhook.name,
+      },
+      meeting: updated.meeting
+        ? { id: updated.meeting.id, title: updated.meeting.title }
+        : null,
+    };
   }
 
   async dispatchForMeeting(
@@ -343,6 +657,7 @@ export class WebhooksService {
           tasks.push(
             this.deliverToEndpoint(
               endpoint,
+              organizationId,
               'MEETING_COMPLETED',
               meeting.id,
               payload,
@@ -364,6 +679,7 @@ export class WebhooksService {
           tasks.push(
             this.deliverToEndpoint(
               endpoint,
+              organizationId,
               'LOW_COMPLIANCE_ALERT',
               meeting.id,
               payload,
@@ -386,6 +702,7 @@ export class WebhooksService {
 
   private async deliverToEndpoint(
     endpoint: { id: string; url: string; secret: string },
+    organizationId: string,
     event: WebhookEventType,
     meetingId: string | null,
     payload: Record<string, unknown>,
@@ -467,11 +784,21 @@ export class WebhooksService {
     let deliveryId: string | null = null;
 
     try {
+      const now = new Date();
       const delivery = await this.prisma.webhookDelivery.create({
         data: {
+          organizationId,
           webhookId: endpoint.id,
           meetingId,
           event,
+          payload: payload as unknown as Prisma.InputJsonValue,
+          status: success
+            ? WebhookDeliveryStatus.DELIVERED
+            : WebhookDeliveryStatus.DEAD_LETTER,
+          attemptCount: 1,
+          maxAttempts: 1,
+          nextAttemptAt: now,
+          deliveredAt: success ? now : null,
           statusCode,
           success,
           errorMessage,

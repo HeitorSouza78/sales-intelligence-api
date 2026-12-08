@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Body,
   Controller,
   Delete,
@@ -9,11 +10,12 @@ import {
   ParseUUIDPipe,
   Patch,
   Post,
+  Query,
   Req,
   UseGuards,
 } from '@nestjs/common';
 import { Throttle } from '@nestjs/throttler';
-import { UserRole } from '@prisma/client';
+import { UserRole, WebhookDeliveryStatus } from '@prisma/client';
 import {
   JwtAuthGuard,
   type AuthenticatedRequest,
@@ -44,6 +46,60 @@ export class WebhooksController {
   @Get()
   async findAll(@Req() req: AuthenticatedRequest) {
     return this.webhooksService.findAllByOrganization(req.user.organizationId);
+  }
+
+  @Get('deliveries')
+  async listDeliveries(
+    @Req() req: AuthenticatedRequest,
+    @Query('endpointId') endpointId?: string,
+    @Query('status') rawStatus?: string,
+    @Query('limit') rawLimit?: string,
+  ) {
+    const uuidRegex =
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    if (endpointId && !uuidRegex.test(endpointId)) {
+      throw new BadRequestException('Parâmetro endpointId inválido.');
+    }
+
+    let status: WebhookDeliveryStatus | undefined;
+    if (rawStatus && rawStatus.trim() !== '') {
+      const normalized = rawStatus.trim().toUpperCase();
+      if (
+        !Object.values(WebhookDeliveryStatus).includes(
+          normalized as WebhookDeliveryStatus,
+        )
+      ) {
+        throw new BadRequestException('Parâmetro status inválido.');
+      }
+      status = normalized as WebhookDeliveryStatus;
+    }
+
+    let limit: number | undefined;
+    if (rawLimit !== undefined && rawLimit !== '') {
+      const parsed = Number(rawLimit);
+      if (!Number.isInteger(parsed) || parsed < 1 || parsed > 100) {
+        throw new BadRequestException(
+          'Parâmetro limit deve ser um inteiro entre 1 e 100.',
+        );
+      }
+      limit = parsed;
+    }
+
+    return this.webhooksService.listDeliveries(req.user.organizationId, {
+      endpointId: endpointId || undefined,
+      status,
+      limit,
+    });
+  }
+
+  @Post('deliveries/:id/retry')
+  @HttpCode(HttpStatus.OK)
+  @Throttle({ default: { limit: 15, ttl: 60000 } })
+  async retryDelivery(
+    @Req() req: AuthenticatedRequest,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
+    return this.webhooksService.retryDelivery(req.user.organizationId, id);
   }
 
   @Patch(':id')

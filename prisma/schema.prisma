@@ -49,6 +49,14 @@ enum BotStatus {
   FAILED
 }
 
+enum WebhookDeliveryStatus {
+  PENDING
+  PROCESSING
+  DELIVERED
+  RETRYING
+  DEAD_LETTER
+}
+
 // ─── Models ──────────────────────────────────────────────
 
 model Organization {
@@ -61,6 +69,7 @@ model Organization {
   users               User[]
   meetings            Meeting[]
   webhookEndpoints    WebhookEndpoint[]
+  webhookDeliveries   WebhookDelivery[]
   invites             OrganizationInvite[]
   playbooks           Playbook[]
   calendarConnections CalendarConnection[]
@@ -148,11 +157,12 @@ model Meeting {
   createdAt          DateTime      @default(now())
   updatedAt        DateTime      @updatedAt
 
-  organization    Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  playbook        Playbook?        @relation(fields: [playbookId], references: [id], onDelete: SetNull)
-  user            User             @relation(fields: [userId], references: [id], onDelete: Cascade)
-  complianceScore ComplianceScore?
-  actionItems     ActionItem[]
+  organization      Organization      @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  playbook          Playbook?         @relation(fields: [playbookId], references: [id], onDelete: SetNull)
+  user              User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  complianceScore   ComplianceScore?
+  actionItems       ActionItem[]
+  webhookDeliveries WebhookDelivery[]
 
   @@index([organizationId, createdAt])
   @@index([playbookId])
@@ -235,18 +245,32 @@ model WebhookEndpoint {
 }
 
 model WebhookDelivery {
-  id           String   @id @default(uuid()) @db.Uuid
-  webhookId    String   @db.Uuid
-  meetingId    String?  @db.Uuid
-  event        String
-  statusCode   Int?
-  success      Boolean
-  errorMessage String?
-  durationMs   Int
-  createdAt    DateTime @default(now())
+  id             String                @id @default(uuid()) @db.Uuid
+  organizationId String                @db.Uuid
+  webhookId      String                @db.Uuid
+  meetingId      String?               @db.Uuid
+  event          String
+  idempotencyKey String?               @unique
+  payload        Json                  @default("{}")
+  status         WebhookDeliveryStatus @default(PENDING)
+  attemptCount   Int                   @default(0)
+  maxAttempts    Int                   @default(5)
+  nextAttemptAt  DateTime              @default(now())
+  lockedAt       DateTime?
+  statusCode     Int?
+  success        Boolean               @default(false)
+  errorMessage   String?
+  durationMs     Int                   @default(0)
+  deliveredAt    DateTime?
+  createdAt      DateTime              @default(now())
+  updatedAt      DateTime              @default(now()) @updatedAt
 
-  webhook WebhookEndpoint @relation(fields: [webhookId], references: [id], onDelete: Cascade)
+  organization Organization    @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  webhook      WebhookEndpoint @relation(fields: [webhookId], references: [id], onDelete: Cascade)
+  meeting      Meeting?        @relation(fields: [meetingId], references: [id], onDelete: SetNull)
 
+  @@index([status, nextAttemptAt])
+  @@index([organizationId, createdAt])
   @@index([webhookId, createdAt])
   @@map("webhook_deliveries")
 }

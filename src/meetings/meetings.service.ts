@@ -35,6 +35,7 @@ import {
   UserRole,
 } from '@prisma/client';
 import type { AuthenticatedUser } from '../auth/jwt-auth.guard.js';
+import { WebhookOutboxWorker } from '../integrations/webhook-outbox.worker.js';
 import { WebhooksService } from '../integrations/webhooks.service.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import {
@@ -232,6 +233,7 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
     config: ConfigService,
     @Optional() private readonly webhooksService?: WebhooksService,
     @Optional() bedrockClient?: BedrockRuntimeClient,
+    @Optional() private readonly webhookOutboxWorker?: WebhookOutboxWorker,
   ) {
     this.bucket = config.getOrThrow<string>('S3_BUCKET_NAME');
     const awsRegion = config.getOrThrow<string>('AWS_REGION');
@@ -860,8 +862,20 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
     const targetStatus = dto.status ?? MeetingStatus.COMPLETED;
 
     try {
-      const { ownerUserId, organizationId, meetingTitle, alreadyUpToDate } =
-        await this.prisma.$transaction(async (tx) => {
+      const serializedActionItems = normalizedActionItems.map(
+        ({ type, description, timestampSeconds }) => ({
+          type,
+          description,
+          ...(timestampSeconds !== null ? { timestampSeconds } : {}),
+        }),
+      );
+
+      const {
+        ownerUserId,
+        organizationId,
+        alreadyUpToDate,
+        enqueuedWebhooks,
+      } = await this.prisma.$transaction(async (tx) => {
           const existing = await tx.meeting.findUnique({
             where: { id: dto.meetingId },
             select: {
@@ -946,8 +960,8 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
             return {
               ownerUserId: existing.userId,
               organizationId: existing.organizationId,
-              meetingTitle: existing.title,
               alreadyUpToDate: true,
+              enqueuedWebhooks: 0,
             };
           }
 
@@ -1000,11 +1014,35 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
             });
           }
 
+          // Transactional Outbox: enfileira entregas de webhook na MESMA transação do COMPLETED.
+          let enqueuedCount = 0;
+          if (
+            this.webhooksService &&
+            targetStatus === MeetingStatus.COMPLETED
+          ) {
+            enqueuedCount =
+              await this.webhooksService.enqueueForMeetingInTransaction(
+                tx,
+                existing.organizationId,
+                {
+                  id: dto.meetingId,
+                  title: existing.title,
+                  status: targetStatus,
+                  meetingType: dto.type ?? null,
+                  complianceScore: resolvedScore,
+                  summary: resolvedNotes,
+                  actionItems: serializedActionItems.map(
+                    ({ type, description }) => ({ type, description }),
+                  ),
+                },
+              );
+          }
+
           return {
             ownerUserId: existing.userId,
             organizationId: existing.organizationId,
-            meetingTitle: existing.title,
             alreadyUpToDate: false,
+            enqueuedWebhooks: enqueuedCount,
           };
         });
 
@@ -1016,15 +1054,7 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
       }
 
       this.logger.log(
-        `[AWS Webhook Salvo com Sucesso] meetingId=${dto.meetingId} | score=${resolvedScore} | itens=${normalizedActionItems.length}`,
-      );
-
-      const serializedActionItems = normalizedActionItems.map(
-        ({ type, description, timestampSeconds }) => ({
-          type,
-          description,
-          ...(timestampSeconds !== null ? { timestampSeconds } : {}),
-        }),
+        `[AWS Webhook Salvo com Sucesso] meetingId=${dto.meetingId} | score=${resolvedScore} | itens=${normalizedActionItems.length} | outbox=${enqueuedWebhooks}`,
       );
 
       this.meetingsGateway.emitMeetingAnalyzed(ownerUserId, organizationId, {
@@ -1044,28 +1074,9 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
           : {}),
       });
 
-      // Disparo assíncrono e não-bloqueante de Outbound Webhooks da organização (CRM/Slack/Zapier).
-      // Só ocorre após commit da transação e nunca em entregas duplicadas (idempotência).
-      if (this.webhooksService && targetStatus === MeetingStatus.COMPLETED) {
-        void this.webhooksService
-          .dispatchForMeeting(organizationId, {
-            id: dto.meetingId,
-            title: meetingTitle,
-            status: targetStatus,
-            meetingType: dto.type ?? null,
-            complianceScore: resolvedScore,
-            summary: resolvedNotes,
-            actionItems: serializedActionItems,
-          })
-          .catch((webhookError) => {
-            this.logger.warn(
-              `Falha não-bloqueante ao disparar webhooks externos para meetingId=${dto.meetingId}: ${
-                webhookError instanceof Error
-                  ? webhookError.message
-                  : String(webhookError)
-              }`,
-            );
-          });
+      // Sinal leve em memória para o worker durável do Outbox disparar quase instantaneamente.
+      if (enqueuedWebhooks > 0) {
+        this.webhookOutboxWorker?.triggerSoon();
       }
     } catch (error) {
       if (error instanceof HttpException) throw error;
