@@ -57,6 +57,17 @@ enum WebhookDeliveryStatus {
   DEAD_LETTER
 }
 
+enum RoleplayStatus {
+  IN_PROGRESS
+  COMPLETED
+  ABANDONED
+}
+
+enum RoleplayDifficulty {
+  REALISTIC
+  HARD
+}
+
 // ─── Models ──────────────────────────────────────────────
 
 model Organization {
@@ -73,6 +84,7 @@ model Organization {
   invites             OrganizationInvite[]
   playbooks           Playbook[]
   calendarConnections CalendarConnection[]
+  roleplaySessions    RoleplaySession[]
 
   @@map("organizations")
 }
@@ -89,8 +101,9 @@ model Playbook {
   createdAt      DateTime @default(now())
   updatedAt      DateTime @updatedAt
 
-  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  meetings     Meeting[]
+  organization     Organization      @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  meetings         Meeting[]
+  roleplaySessions RoleplaySession[]
 
   @@index([organizationId, isActive])
   @@map("playbooks")
@@ -131,6 +144,7 @@ model User {
   webhookEndpoints   WebhookEndpoint[]
   sentInvites        OrganizationInvite[] @relation("SentOrganizationInvites")
   calendarConnection CalendarConnection?
+  roleplaySessions   RoleplaySession[]
 
   @@index([organizationId])
   @@map("users")
@@ -168,6 +182,7 @@ model Meeting {
   complianceScore   ComplianceScore?
   actionItems       ActionItem[]
   webhookDeliveries WebhookDelivery[]
+  roleplaySessions  RoleplaySession[]
 
   @@index([organizationId, createdAt])
   @@index([playbookId])
@@ -278,4 +293,34 @@ model WebhookDelivery {
   @@index([organizationId, createdAt])
   @@index([webhookId, createdAt])
   @@map("webhook_deliveries")
+}
+
+model RoleplaySession {
+  id              String             @id @default(uuid()) @db.Uuid
+  organizationId  String             @db.Uuid
+  userId          String             @db.Uuid
+  meetingId       String?            @db.Uuid
+  playbookId      String?            @db.Uuid
+  title           String
+  difficulty      RoleplayDifficulty @default(REALISTIC)
+  scenarioContext Json
+  messages        Json               @default("[]")
+  status          RoleplayStatus     @default(IN_PROGRESS)
+  turnCount       Int                @default(0)
+  maxTurns        Int                @default(8)
+  finalScore      Int?
+  evaluation      Json?
+  completedAt     DateTime?
+  createdAt       DateTime           @default(now())
+  updatedAt       DateTime           @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  meeting      Meeting?     @relation(fields: [meetingId], references: [id], onDelete: SetNull)
+  playbook     Playbook?    @relation(fields: [playbookId], references: [id], onDelete: SetNull)
+
+  @@index([organizationId, userId, createdAt])
+  @@index([organizationId, status])
+  @@index([meetingId])
+  @@map("roleplay_sessions")
 }

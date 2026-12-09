@@ -11,6 +11,7 @@ import { MeetingsModule } from './meetings/meetings.module.js';
 import { OrganizationsModule } from './organizations/organizations.module.js';
 import { PlaybooksModule } from './playbooks/playbooks.module.js';
 import { PrismaModule } from './prisma/prisma.module.js';
+import { RoleplayModule } from './roleplay/roleplay.module.js';
 
 @Module({
   imports: [
@@ -24,6 +25,7 @@ import { PrismaModule } from './prisma/prisma.module.js';
     CoachingModule,
     MeetingsModule,
     CaptureModule,
+    RoleplayModule,
   ],
   controllers: [AppController],
   providers: [AppService],
