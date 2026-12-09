@@ -8,6 +8,7 @@ import {
   IsIn,
   IsNotEmpty,
   IsNumber,
+  IsObject,
   IsOptional,
   IsString,
   IsUUID,
@@ -27,6 +28,24 @@ export type MeetingAnalysisType = (typeof MEETING_ANALYSIS_TYPES)[number];
 
 export const OBJECTION_SEVERITIES = ['LOW', 'MEDIUM', 'HIGH'] as const;
 export type ObjectionSeverity = (typeof OBJECTION_SEVERITIES)[number];
+
+export const DEAL_HEALTH_STATUSES = ['HOT', 'WARM', 'AT_RISK'] as const;
+export type DealHealthStatus = (typeof DEAL_HEALTH_STATUSES)[number];
+
+export const MUTUAL_PLAN_OWNERS = ['SELLER', 'PROSPECT'] as const;
+export type MutualPlanOwner = (typeof MUTUAL_PLAN_OWNERS)[number];
+
+export const HANDOFF_PROMISE_CATEGORIES = [
+  'PRAZO',
+  'DESCONTO_PRECO',
+  'ESCOPO_ENTREGAVEL',
+  'INTEGRACAO_TECNICA',
+  'OUTRO',
+] as const;
+export type HandoffPromiseCategory = (typeof HANDOFF_PROMISE_CATEGORIES)[number];
+
+export const RISK_LEVELS = ['LOW', 'MEDIUM', 'HIGH'] as const;
+export type RiskLevel = (typeof RISK_LEVELS)[number];
 
 export class ActionItemPayloadDto {
   @IsEnum(ActionItemType)
@@ -134,6 +153,156 @@ export class ScorecardCriterionResultDto {
   timestampSeconds?: number;
 }
 
+export class TalkMetricsDto {
+  @IsNumber()
+  @Min(0)
+  @Max(100)
+  sellerTalkPercent: number;
+
+  @IsNumber()
+  @Min(0)
+  @Max(100)
+  prospectTalkPercent: number;
+
+  @IsNumber()
+  @Min(0)
+  @Max(86400)
+  longestMonologueSeconds: number;
+
+  @IsNumber()
+  @Min(0)
+  @Max(500)
+  sellerQuestionsCount: number;
+
+  @IsOptional()
+  @IsObject()
+  speakerMapping?: Record<string, string>;
+}
+
+export class MutualActionStepDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(500)
+  step: string;
+
+  @IsIn(MUTUAL_PLAN_OWNERS)
+  owner: MutualPlanOwner;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(120)
+  dueDateText?: string;
+}
+
+export class DealHealthDto {
+  @IsIn(DEAL_HEALTH_STATUSES)
+  status: DealHealthStatus;
+
+  @IsNumber()
+  @Min(0)
+  @Max(100)
+  winProbability: number;
+
+  @IsArray()
+  @ArrayMaxSize(15)
+  @IsString({ each: true })
+  positiveSignals: string[];
+
+  @IsArray()
+  @ArrayMaxSize(15)
+  @IsString({ each: true })
+  redFlags: string[];
+
+  @IsArray()
+  @ArrayMaxSize(20)
+  @ValidateNested({ each: true })
+  @Type(() => MutualActionStepDto)
+  mutualActionPlan: MutualActionStepDto[];
+}
+
+export class CoachingRewriteDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(160)
+  topic: string;
+
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  @Max(86400)
+  timestampSeconds?: number;
+
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(1000)
+  whatYouSaid: string;
+
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(1200)
+  whatToSayNext: string;
+
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(800)
+  rationale: string;
+}
+
+export class HandoffPromiseDto {
+  @IsIn(HANDOFF_PROMISE_CATEGORIES)
+  category: HandoffPromiseCategory;
+
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(800)
+  promise: string;
+
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  @Max(86400)
+  timestampSeconds?: number;
+
+  @IsIn(RISK_LEVELS)
+  riskLevel: RiskLevel;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(600)
+  alertNote?: string;
+}
+
+export class HandoffAuditDto {
+  @IsArray()
+  @ArrayMaxSize(30)
+  @ValidateNested({ each: true })
+  @Type(() => HandoffPromiseDto)
+  promises: HandoffPromiseDto[];
+
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(2000)
+  handoffSummary: string;
+}
+
+export class WhatsappKitDto {
+  @IsString()
+  @MaxLength(2500)
+  immediateFollowUp: string;
+
+  @IsString()
+  @MaxLength(2500)
+  followUp48h: string;
+
+  @IsString()
+  @MaxLength(2000)
+  audioScript30s: string;
+
+  @IsString()
+  @MaxLength(2000)
+  managerDigest: string;
+}
+
 export class AwsWebhookDto {
   @IsUUID()
   meetingId: string;
@@ -197,4 +366,31 @@ export class AwsWebhookDto {
   @ValidateNested({ each: true })
   @Type(() => ObjectionItemDto)
   objections?: ObjectionItemDto[];
+
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => TalkMetricsDto)
+  talkMetrics?: TalkMetricsDto;
+
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => DealHealthDto)
+  dealHealth?: DealHealthDto;
+
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(10)
+  @ValidateNested({ each: true })
+  @Type(() => CoachingRewriteDto)
+  coachingRewrites?: CoachingRewriteDto[];
+
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => HandoffAuditDto)
+  handoffAudit?: HandoffAuditDto;
+
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => WhatsappKitDto)
+  whatsappKit?: WhatsappKitDto;
 }

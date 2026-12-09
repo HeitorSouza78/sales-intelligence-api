@@ -40,9 +40,14 @@ import { WebhooksService } from '../integrations/webhooks.service.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import {
   AwsWebhookDto,
+  type CoachingRewriteDto,
+  type DealHealthDto,
+  type HandoffAuditDto,
   type ObjectionItemDto,
   type ScorecardCriterionResultDto,
+  type TalkMetricsDto,
   type TranscriptSegmentDto,
+  type WhatsappKitDto,
 } from './dto/aws-webhook.dto.js';
 import {
   CreateUploadUrlDto,
@@ -143,6 +148,11 @@ export interface MeetingDetailResponse {
   followUpEmail: FollowUpEmailStored | null;
   transcriptSegments: TranscriptSegmentDto[] | null;
   objections: ObjectionItemDto[] | null;
+  talkMetrics: TalkMetricsDto | null;
+  dealHealth: DealHealthDto | null;
+  coachingRewrites: CoachingRewriteDto[] | null;
+  handoffAudit: HandoffAuditDto | null;
+  whatsappKit: WhatsappKitDto | null;
   createdAt: Date;
   updatedAt: Date;
   complianceScore: {
@@ -164,7 +174,7 @@ export interface MeetingDetailResponse {
 
 const DEFAULT_BEDROCK_MODEL_BASIC = 'amazon.nova-lite-v1:0';
 const DEFAULT_BEDROCK_MODEL_ENTERPRISE =
-  'us.anthropic.claude-3-5-sonnet-20241022-v2:0';
+  'us.anthropic.claude-sonnet-4-5-20250929-v1:0';
 
 const TONE_INSTRUCTIONS: Record<FollowUpTone, string> = {
   CONSULTATIVE:
@@ -194,6 +204,41 @@ function parseObjections(
 ): ObjectionItemDto[] | null {
   if (!Array.isArray(raw)) return null;
   return raw as unknown as ObjectionItemDto[];
+}
+
+function parseTalkMetrics(
+  raw: Prisma.JsonValue | null | undefined,
+): TalkMetricsDto | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  return raw as unknown as TalkMetricsDto;
+}
+
+function parseDealHealth(
+  raw: Prisma.JsonValue | null | undefined,
+): DealHealthDto | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  return raw as unknown as DealHealthDto;
+}
+
+function parseCoachingRewrites(
+  raw: Prisma.JsonValue | null | undefined,
+): CoachingRewriteDto[] | null {
+  if (!Array.isArray(raw)) return null;
+  return raw as unknown as CoachingRewriteDto[];
+}
+
+function parseHandoffAudit(
+  raw: Prisma.JsonValue | null | undefined,
+): HandoffAuditDto | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  return raw as unknown as HandoffAuditDto;
+}
+
+function parseWhatsappKit(
+  raw: Prisma.JsonValue | null | undefined,
+): WhatsappKitDto | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  return raw as unknown as WhatsappKitDto;
 }
 
 function parseFollowUpEmail(
@@ -618,6 +663,11 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
       followUpEmail: parseFollowUpEmail(meeting.followUpEmail),
       transcriptSegments: parseTranscriptSegments(meeting.transcriptSegments),
       objections: parseObjections(meeting.objections),
+      talkMetrics: parseTalkMetrics(meeting.talkMetrics),
+      dealHealth: parseDealHealth(meeting.dealHealth),
+      coachingRewrites: parseCoachingRewrites(meeting.coachingRewrites),
+      handoffAudit: parseHandoffAudit(meeting.handoffAudit),
+      whatsappKit: parseWhatsappKit(meeting.whatsappKit),
       createdAt: meeting.createdAt,
       updatedAt: meeting.updatedAt,
       complianceScore: meeting.complianceScore
@@ -888,6 +938,11 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
               scorecardResults: true,
               transcriptSegments: true,
               objections: true,
+              talkMetrics: true,
+              dealHealth: true,
+              coachingRewrites: true,
+              handoffAudit: true,
+              whatsappKit: true,
               complianceScore: {
                 select: { score: true, notes: true },
               },
@@ -944,6 +999,26 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
             dto.objections === undefined ||
             JSON.stringify(existing.objections ?? null) ===
               JSON.stringify(dto.objections);
+          const sameTalkMetrics =
+            dto.talkMetrics === undefined ||
+            JSON.stringify(existing.talkMetrics ?? null) ===
+              JSON.stringify(dto.talkMetrics);
+          const sameDealHealth =
+            dto.dealHealth === undefined ||
+            JSON.stringify(existing.dealHealth ?? null) ===
+              JSON.stringify(dto.dealHealth);
+          const sameCoachingRewrites =
+            dto.coachingRewrites === undefined ||
+            JSON.stringify(existing.coachingRewrites ?? null) ===
+              JSON.stringify(dto.coachingRewrites);
+          const sameHandoffAudit =
+            dto.handoffAudit === undefined ||
+            JSON.stringify(existing.handoffAudit ?? null) ===
+              JSON.stringify(dto.handoffAudit);
+          const sameWhatsappKit =
+            dto.whatsappKit === undefined ||
+            JSON.stringify(existing.whatsappKit ?? null) ===
+              JSON.stringify(dto.whatsappKit);
           const isDuplicateDelivery =
             existing.status === MeetingStatus.COMPLETED &&
             targetStatus === MeetingStatus.COMPLETED &&
@@ -951,6 +1026,11 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
             sameScorecard &&
             sameSegments &&
             sameObjections &&
+            sameTalkMetrics &&
+            sameDealHealth &&
+            sameCoachingRewrites &&
+            sameHandoffAudit &&
+            sameWhatsappKit &&
             existing.complianceScore !== null &&
             Number(existing.complianceScore.score) === resolvedScore &&
             (existing.complianceScore.notes ?? null) === resolvedNotes &&
@@ -986,6 +1066,36 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
                 ? {
                     objections:
                       dto.objections as unknown as Prisma.InputJsonValue,
+                  }
+                : {}),
+              ...(dto.talkMetrics !== undefined
+                ? {
+                    talkMetrics:
+                      dto.talkMetrics as unknown as Prisma.InputJsonValue,
+                  }
+                : {}),
+              ...(dto.dealHealth !== undefined
+                ? {
+                    dealHealth:
+                      dto.dealHealth as unknown as Prisma.InputJsonValue,
+                  }
+                : {}),
+              ...(dto.coachingRewrites !== undefined
+                ? {
+                    coachingRewrites:
+                      dto.coachingRewrites as unknown as Prisma.InputJsonValue,
+                  }
+                : {}),
+              ...(dto.handoffAudit !== undefined
+                ? {
+                    handoffAudit:
+                      dto.handoffAudit as unknown as Prisma.InputJsonValue,
+                  }
+                : {}),
+              ...(dto.whatsappKit !== undefined
+                ? {
+                    whatsappKit:
+                      dto.whatsappKit as unknown as Prisma.InputJsonValue,
                   }
                 : {}),
             },
@@ -1072,6 +1182,19 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
         ...(dto.transcriptSegments !== undefined
           ? { transcriptSegments: dto.transcriptSegments }
           : {}),
+        ...(dto.talkMetrics !== undefined
+          ? { talkMetrics: dto.talkMetrics }
+          : {}),
+        ...(dto.dealHealth !== undefined ? { dealHealth: dto.dealHealth } : {}),
+        ...(dto.coachingRewrites !== undefined
+          ? { coachingRewrites: dto.coachingRewrites }
+          : {}),
+        ...(dto.handoffAudit !== undefined
+          ? { handoffAudit: dto.handoffAudit }
+          : {}),
+        ...(dto.whatsappKit !== undefined
+          ? { whatsappKit: dto.whatsappKit }
+          : {}),
       });
 
       // Sinal leve em memória para o worker durável do Outbox disparar quase instantaneamente.
@@ -1137,6 +1260,10 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
         : this.bedrockModelBasic;
 
     const scorecard = parseScorecardResults(meeting.scorecardResults);
+    const objections = parseObjections(meeting.objections);
+    const handoffAudit = parseHandoffAudit(meeting.handoffAudit);
+    const segments = parseTranscriptSegments(meeting.transcriptSegments);
+
     const actionItemsBlock =
       meeting.actionItems.length > 0
         ? meeting.actionItems
@@ -1154,6 +1281,35 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
             .join('\n')
         : 'Análise geral sem playbook específico.';
 
+    const objectionsBlock =
+      objections && objections.length > 0
+        ? objections
+            .map(
+              (o) =>
+                `- [${o.category} | ${o.severity ?? 'MEDIUM'}] ${o.objection}${o.handlingFeedback ? ` (Contorno: ${o.handlingFeedback})` : ''}`,
+            )
+            .join('\n')
+        : 'Nenhuma objeção crítica registrada.';
+
+    const promisesBlock =
+      handoffAudit && handoffAudit.promises.length > 0
+        ? handoffAudit.promises
+            .map(
+              (p) =>
+                `- [${p.category} | Risco ${p.riskLevel}] ${p.promise}${p.alertNote ? ` — Alerta: ${p.alertNote}` : ''}`,
+            )
+            .join('\n')
+        : 'Nenhuma promessa específica registrada.';
+
+    const transcriptExcerpts =
+      segments && segments.length > 0
+        ? segments
+            .slice(0, 14)
+            .map((s) => `${s.speaker ? `[${s.speaker}] ` : ''}${s.text}`)
+            .join('\n')
+            .slice(0, 2400)
+        : 'Transcrição por trechos indisponível.';
+
     const prompt = [
       'Você é um especialista sênior em vendas B2B e redação comercial em português do Brasil.',
       'Gere um e-mail de follow-up pronto para envio ao cliente com base nos dados reais desta reunião.',
@@ -1169,8 +1325,17 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
       'Itens de ação identificados:',
       actionItemsBlock,
       '',
+      'Objeções levantadas pelo cliente (enderece com sutileza e clareza no follow-up):',
+      objectionsBlock,
+      '',
+      'Promessas e compromissos assumidos (alinhe exatamente o que foi combinado, sem exagerar):',
+      promisesBlock,
+      '',
       'Highlights do scorecard:',
       scorecardBlock,
+      '',
+      'Trechos-chave da transcrição:',
+      transcriptExcerpts,
       '',
       'Regras obrigatórias de saída:',
       '1. Responda EXCLUSIVAMENTE com um JSON válido no formato: {"subject": "...", "body": "..."}',

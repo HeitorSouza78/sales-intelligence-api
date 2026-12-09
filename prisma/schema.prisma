@@ -154,6 +154,11 @@ model Meeting {
   followUpEmail      Json? // cache do e-mail de follow-up gerado por IA ({ tone, subject, body, generatedAt })
   transcriptSegments Json? // segmentos sincronizados [{ startSeconds, endSeconds, speaker?, text }]
   objections         Json? // objeções estruturadas [{ category, objection, timestampSeconds?, severity?, handlingFeedback? }]
+  talkMetrics        Json? // dinâmica de fala { sellerTalkPercent, prospectTalkPercent, longestMonologueSeconds, sellerQuestionsCount, speakerMapping? }
+  dealHealth         Json? // saúde do deal { status, winProbability, positiveSignals, redFlags, mutualActionPlan }
+  coachingRewrites   Json? // reescritas de coaching [{ topic, timestampSeconds?, whatYouSaid, whatToSayNext, rationale }]
+  handoffAudit       Json? // auditoria anti-churn { promises: [...], handoffSummary }
+  whatsappKit        Json? // kit WhatsApp { immediateFollowUp, followUp48h, audioScript30s, managerDigest }
   createdAt          DateTime      @default(now())
   updatedAt        DateTime      @updatedAt
 

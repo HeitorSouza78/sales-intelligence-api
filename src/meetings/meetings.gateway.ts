@@ -16,10 +16,15 @@ import {
 import type { Server, Socket } from 'socket.io';
 import type { JwtPayload } from '../auth/auth.constants.js';
 import type {
+  CoachingRewriteDto,
+  DealHealthDto,
+  HandoffAuditDto,
   MeetingAnalysisType,
   ObjectionItemDto,
   ScorecardCriterionResultDto,
+  TalkMetricsDto,
   TranscriptSegmentDto,
+  WhatsappKitDto,
 } from './dto/aws-webhook.dto.js';
 
 export interface AnalyzedActionItemPayload {
@@ -39,6 +44,11 @@ export interface MeetingAnalyzedEvent {
   scorecardResults?: ScorecardCriterionResultDto[];
   objections?: ObjectionItemDto[];
   transcriptSegments?: TranscriptSegmentDto[];
+  talkMetrics?: TalkMetricsDto;
+  dealHealth?: DealHealthDto;
+  coachingRewrites?: CoachingRewriteDto[];
+  handoffAudit?: HandoffAuditDto;
+  whatsappKit?: WhatsappKitDto;
 }
 
 export interface MeetingBotStatusEvent {

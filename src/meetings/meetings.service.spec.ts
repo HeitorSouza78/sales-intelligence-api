@@ -935,4 +935,205 @@ describe('MeetingsService & MeetingsGateway (Multi-Tenant Organization + RBAC)',
       }),
     );
   });
+
+  it('processAwsWebhook persiste e emite os 5 blocos do Motor Comercial V2 e findOneById os retorna', async () => {
+    const { service, tx, roomEmit, findFirstMock } = createService();
+
+    const talkMetrics = {
+      sellerTalkPercent: 64,
+      prospectTalkPercent: 36,
+      longestMonologueSeconds: 95,
+      sellerQuestionsCount: 7,
+      speakerMapping: { 'Speaker 0': 'Vendedor', 'Speaker 1': 'Cliente' },
+    };
+    const dealHealth = {
+      status: 'HOT' as const,
+      winProbability: 82,
+      positiveSignals: ['Cliente pediu proposta formal para sexta'],
+      redFlags: ['Aprovação do CFO pendente'],
+      mutualActionPlan: [
+        {
+          step: 'Enviar minuta contratual',
+          owner: 'SELLER' as const,
+          dueDateText: 'sexta-feira',
+        },
+      ],
+    };
+    const coachingRewrites = [
+      {
+        topic: 'Defesa de Preço',
+        timestampSeconds: 142,
+        whatYouSaid: 'Podemos dar 15% de desconto se fechar hoje.',
+        whatToSayNext:
+          'Antes de falar em desconto, vamos confirmar o ROI nos primeiros 90 dias.',
+        rationale: 'Ancora valor antes de ceder margem.',
+      },
+    ];
+    const handoffAudit = {
+      promises: [
+        {
+          category: 'PRAZO' as const,
+          promise: 'Go-live em 10 dias úteis',
+          timestampSeconds: 210,
+          riskLevel: 'HIGH' as const,
+          alertNote: 'Prazo padrão de onboarding é 15 dias úteis.',
+        },
+      ],
+      handoffSummary:
+        'Cliente prioriza integração CRM e espera go-live acelerado.',
+    };
+    const whatsappKit = {
+      immediateFollowUp: 'Oi João! Obrigado pela conversa de hoje.',
+      followUp48h: 'Oi João, conseguiu revisar a proposta com o financeiro?',
+      audioScript30s: 'Fala João, passando rápido para confirmar nosso plano.',
+      managerDigest: 'Deal quente (82%): proposta enviada, go-live pedido em 10d.',
+    };
+
+    await service.processAwsWebhook({
+      meetingId: MEETING_ID,
+      status: MeetingStatus.COMPLETED,
+      audioUrl: OWNER_AUDIO,
+      complianceScore: 88,
+      type: 'NEGOTIATION',
+      notes: 'Resumo: Negociação avançada',
+      actionItems: [{ type: ActionItemType.TASK, description: 'Enviar minuta' }],
+      talkMetrics,
+      dealHealth,
+      coachingRewrites,
+      handoffAudit,
+      whatsappKit,
+    });
+
+    expect(tx.meeting.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          talkMetrics,
+          dealHealth,
+          coachingRewrites,
+          handoffAudit,
+          whatsappKit,
+        }),
+      }),
+    );
+    expect(roomEmit).toHaveBeenCalledWith(
+      'meeting.analyzed',
+      expect.objectContaining({
+        talkMetrics,
+        dealHealth,
+        coachingRewrites,
+        handoffAudit,
+        whatsappKit,
+      }),
+    );
+
+    findFirstMock.mockResolvedValueOnce({
+      id: MEETING_ID,
+      organizationId: ORG_A,
+      title: 'Negociação V2',
+      scheduledAt: new Date(),
+      videoUrl: `s3://test-bucket/meetings/${OWNER_ID}/${MEETING_ID}/original.mp4`,
+      audioUrl: OWNER_AUDIO,
+      status: MeetingStatus.COMPLETED,
+      source: 'MANUAL_UPLOAD',
+      botStatus: null,
+      externalMeetingUrl: null,
+      userId: OWNER_ID,
+      user: { id: OWNER_ID, name: 'Ana', email: 'ana@orga.com' },
+      playbook: null,
+      scorecardResults: null,
+      followUpEmail: null,
+      transcriptSegments: null,
+      objections: null,
+      talkMetrics,
+      dealHealth,
+      coachingRewrites,
+      handoffAudit,
+      whatsappKit,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+      complianceScore: {
+        id: 'cs-1',
+        score: '88.00',
+        notes: 'Resumo: Negociação avançada',
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+      actionItems: [],
+    });
+
+    const detail = await service.findOneById(MEETING_ID, MANAGER_A);
+    expect(detail.dealHealth?.status).toBe('HOT');
+    expect(detail.talkMetrics?.sellerTalkPercent).toBe(64);
+    expect(detail.coachingRewrites).toHaveLength(1);
+    expect(detail.handoffAudit?.promises[0].riskLevel).toBe('HIGH');
+    expect(detail.whatsappKit?.immediateFollowUp).toContain('Oi João');
+  });
+
+  it('generateFollowUpEmail enriquece o prompt do Bedrock com objeções, promessas de handoff e trechos da transcrição', async () => {
+    const { service, findFirstMock, bedrockSendMock } = createService();
+
+    findFirstMock.mockResolvedValueOnce({
+      id: MEETING_ID,
+      organizationId: ORG_A,
+      title: 'Negociação Enterprise',
+      status: MeetingStatus.COMPLETED,
+      userId: OWNER_ID,
+      user: { id: OWNER_ID, name: 'Ana Gestora', email: 'ana@orga.com' },
+      organization: { name: 'Org A', plan: Plan.ENTERPRISE },
+      playbook: null,
+      complianceScore: { score: '86.00', notes: 'Resumo: Cliente avaliando ROI' },
+      actionItems: [
+        { type: ActionItemType.TASK, description: 'Enviar proposta formal' },
+      ],
+      scorecardResults: null,
+      followUpEmail: null,
+      objections: [
+        {
+          category: 'Preço / Orçamento',
+          objection: 'Valor anual acima do budget do Q4',
+          severity: 'HIGH',
+          handlingFeedback: 'Apresentar parcelamento semestral.',
+        },
+      ],
+      handoffAudit: {
+        promises: [
+          {
+            category: 'INTEGRACAO_TECNICA',
+            promise: 'Conector nativo com HubSpot incluso',
+            riskLevel: 'MEDIUM',
+            alertNote: 'Validar escopo com Engenharia.',
+          },
+        ],
+        handoffSummary: 'Cliente usa HubSpot.',
+      },
+      transcriptSegments: [
+        {
+          startSeconds: 12,
+          endSeconds: 20,
+          speaker: 'Speaker 1',
+          text: 'Precisamos fechar até sexta-feira para entrar no Q4.',
+        },
+      ],
+    });
+
+    await service.generateFollowUpEmail(MEETING_ID, MANAGER_A, {
+      tone: 'EXECUTIVE',
+    });
+
+    expect(bedrockSendMock).toHaveBeenCalledTimes(1);
+    const cmd = bedrockSendMock.mock.calls[0][0] as ConverseCommand;
+    expect(cmd.input.modelId).toBe(
+      'us.anthropic.claude-sonnet-4-5-20250929-v1:0',
+    );
+    const sentPrompt =
+      cmd.input.messages?.[0]?.content?.[0] &&
+      'text' in cmd.input.messages[0].content[0]
+        ? (cmd.input.messages[0].content[0].text ?? '')
+        : '';
+    expect(sentPrompt).toContain('Valor anual acima do budget do Q4');
+    expect(sentPrompt).toContain('Conector nativo com HubSpot incluso');
+    expect(sentPrompt).toContain(
+      'Precisamos fechar até sexta-feira para entrar no Q4.',
+    );
+  });
 });
