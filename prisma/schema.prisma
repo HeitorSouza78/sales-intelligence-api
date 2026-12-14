@@ -88,6 +88,36 @@ enum UsageEventType {
   ROLEPLAY_FINISH
 }
 
+enum CrmProvider {
+  PIPEDRIVE
+  RD_STATION
+  MOCK
+}
+
+enum CrmConnectionStatus {
+  CONNECTED
+  ERROR
+  DISCONNECTED
+}
+
+enum ProposedActionType {
+  CRM_CREATE_NOTE
+  CRM_CREATE_TASK
+  CRM_UPDATE_DEAL
+  FOLLOWUP_EMAIL_DRAFT
+  NEXT_MEETING_TASK
+}
+
+enum ProposedActionStatus {
+  PROPOSED
+  APPROVED
+  EXECUTING
+  EXECUTED
+  FAILED
+  REJECTED
+  UNDONE
+}
+
 // ─── Models ──────────────────────────────────────────────
 
 model Organization {
@@ -119,6 +149,10 @@ model Organization {
   calendarConnections CalendarConnection[]
   roleplaySessions    RoleplaySession[]
   usageLedger         UsageLedger[]
+  crmConnections      CrmConnection[]
+  proposedActions     ProposedAction[]
+  approvalTokens      ActionApprovalToken[]
+  actionAuditLogs     ActionAuditLog[]
 
   @@map("organizations")
 }
@@ -223,6 +257,8 @@ model Meeting {
   webhookDeliveries WebhookDelivery[]
   roleplaySessions  RoleplaySession[]
   usageLedger       UsageLedger[]
+  proposedActions   ProposedAction[]
+  approvalTokens    ActionApprovalToken[]
 
   @@index([organizationId, createdAt])
   @@index([playbookId])
@@ -396,4 +432,108 @@ model UsageLedger {
   @@index([organizationId, createdAt])
   @@index([meetingId])
   @@map("usage_ledger")
+}
+
+model CrmConnection {
+  id                    String              @id @default(uuid()) @db.Uuid
+  organizationId        String              @db.Uuid
+  provider              CrmProvider
+  status                CrmConnectionStatus @default(CONNECTED)
+  accountLabel          String?
+  apiDomain             String?
+  accessTokenEncrypted  String?
+  refreshTokenEncrypted String?
+  tokenExpiresAt        DateTime?
+  fieldMapping          Json?
+  dryRun                Boolean             @default(false)
+  lastSyncedAt          DateTime?
+  lastError             String?
+  createdAt             DateTime            @default(now())
+  updatedAt             DateTime            @updatedAt
+
+  organization    Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  proposedActions ProposedAction[]
+
+  @@unique([organizationId, provider])
+  @@index([organizationId, status])
+  @@map("crm_connections")
+}
+
+model ProposedAction {
+  id                 String               @id @default(uuid()) @db.Uuid
+  organizationId     String               @db.Uuid
+  meetingId          String               @db.Uuid
+  userId             String               @db.Uuid
+  crmConnectionId    String?              @db.Uuid
+  type               ProposedActionType
+  status             ProposedActionStatus @default(PROPOSED)
+  isReversible       Boolean              @default(true)
+  title              String
+  rationale          String?
+  targetDealId       String?
+  targetDealTitle    String?
+  payload            Json
+  previousState      Json?
+  externalResourceId String?
+  executedInDryRun   Boolean              @default(false)
+  idempotencyKey     String               @unique
+  attempts           Int                  @default(0)
+  maxAttempts        Int                  @default(5)
+  nextAttemptAt      DateTime?
+  lastError          String?
+  approvedByUserId   String?              @db.Uuid
+  approvedViaToken   Boolean              @default(false)
+  approvedAt         DateTime?
+  executedAt         DateTime?
+  undoneAt           DateTime?
+  createdAt          DateTime             @default(now())
+  updatedAt          DateTime             @updatedAt
+
+  organization  Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  meeting       Meeting          @relation(fields: [meetingId], references: [id], onDelete: Cascade)
+  crmConnection CrmConnection?   @relation(fields: [crmConnectionId], references: [id], onDelete: SetNull)
+  auditLogs     ActionAuditLog[]
+
+  @@index([organizationId, status, nextAttemptAt])
+  @@index([meetingId, status])
+  @@index([organizationId, userId, createdAt])
+  @@map("proposed_actions")
+}
+
+model ActionApprovalToken {
+  id              String    @id @default(uuid()) @db.Uuid
+  organizationId  String    @db.Uuid
+  meetingId       String    @db.Uuid
+  createdByUserId String    @db.Uuid
+  tokenHash       String    @unique
+  expiresAt       DateTime
+  usedAt          DateTime?
+  revokedAt       DateTime?
+  createdAt       DateTime  @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  meeting      Meeting      @relation(fields: [meetingId], references: [id], onDelete: Cascade)
+
+  @@index([meetingId, expiresAt])
+  @@map("action_approval_tokens")
+}
+
+model ActionAuditLog {
+  id             String                @id @default(uuid()) @db.Uuid
+  organizationId String                @db.Uuid
+  actionId       String                @db.Uuid
+  fromStatus     ProposedActionStatus?
+  toStatus       ProposedActionStatus
+  actorType      String
+  actorId        String?
+  actorIp        String?
+  actorUserAgent String?
+  details        Json?
+  createdAt      DateTime              @default(now())
+
+  organization Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  action       ProposedAction @relation(fields: [actionId], references: [id], onDelete: Cascade)
+
+  @@index([actionId, createdAt])
+  @@map("action_audit_logs")
 }

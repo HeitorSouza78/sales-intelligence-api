@@ -8,6 +8,7 @@ export interface PlanFeatures {
   customPlaybooks: boolean;
   coaching: boolean;
   webhooks: boolean;
+  crmSync: boolean;
   enterpriseModel: boolean;
 }
 
@@ -51,6 +52,7 @@ export const PLAN_CATALOG: Record<CanonicalPlanCode, PlanDefinition> = {
       customPlaybooks: false,
       coaching: false,
       webhooks: false,
+      crmSync: false,
       enterpriseModel: false,
     },
     highlights: [
@@ -76,6 +78,7 @@ export const PLAN_CATALOG: Record<CanonicalPlanCode, PlanDefinition> = {
       customPlaybooks: true,
       coaching: false,
       webhooks: false,
+      crmSync: false,
       enterpriseModel: false,
     },
     highlights: [
@@ -101,6 +104,7 @@ export const PLAN_CATALOG: Record<CanonicalPlanCode, PlanDefinition> = {
       customPlaybooks: true,
       coaching: false,
       webhooks: false,
+      crmSync: false,
       enterpriseModel: false,
     },
     highlights: [
@@ -127,6 +131,7 @@ export const PLAN_CATALOG: Record<CanonicalPlanCode, PlanDefinition> = {
       customPlaybooks: true,
       coaching: true,
       webhooks: true,
+      crmSync: true,
       enterpriseModel: false,
     },
     highlights: [
@@ -152,6 +157,7 @@ export const PLAN_CATALOG: Record<CanonicalPlanCode, PlanDefinition> = {
       customPlaybooks: true,
       coaching: true,
       webhooks: true,
+      crmSync: true,
       enterpriseModel: true,
     },
     highlights: [

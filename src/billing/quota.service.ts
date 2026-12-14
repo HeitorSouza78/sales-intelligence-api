@@ -387,6 +387,21 @@ export class QuotaService {
     }
   }
 
+  async assertCanUseCrmSync(organizationId: string): Promise<void> {
+    const snapshot = await this.getOrganizationUsage(organizationId);
+    this.assertActiveSubscription(snapshot);
+
+    if (!snapshot.planDefinition.features.crmSync) {
+      throw new PlanLimitException({
+        code: 'FEATURE_NOT_IN_PLAN',
+        message:
+          'A sincronização nativa com CRM (Pipedrive / escrita automática com 1 toque) está disponível a partir do plano Growth.',
+        currentPlan: snapshot.plan,
+        requiredPlan: 'GROWTH',
+      });
+    }
+  }
+
   async assertCanStartRoleplay(organizationId: string): Promise<void> {
     const snapshot = await this.getOrganizationUsage(organizationId);
     this.assertActiveSubscription(snapshot);

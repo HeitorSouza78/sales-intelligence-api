@@ -28,6 +28,7 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { ActionsService } from '../actions/actions.service.js';
 import {
   ActionItemType,
   BotStatus,
@@ -298,6 +299,7 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
     @Optional() private readonly webhookOutboxWorker?: WebhookOutboxWorker,
     @Optional() private readonly quotaService?: QuotaService,
     @Optional() private readonly usageLedgerService?: UsageLedgerService,
+    @Optional() private readonly actionsService?: ActionsService,
   ) {
     this.bucket = config.getOrThrow<string>('S3_BUCKET_NAME');
     const awsRegion = config.getOrThrow<string>('AWS_REGION');
@@ -1301,6 +1303,19 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
       // Sinal leve em memória para o worker durável do Outbox disparar quase instantaneamente.
       if (enqueuedWebhooks > 0) {
         this.webhookOutboxWorker?.triggerSoon();
+      }
+
+      // Gera propostas de ações pós-call (CRM + Follow-up) de forma idempotente
+      if (this.actionsService && targetStatus === MeetingStatus.COMPLETED) {
+        await this.actionsService
+          .generateProposalsForMeeting(dto.meetingId)
+          .catch((err) => {
+            this.logger.warn(
+              `Falha ao gerar propostas de ações pós-call para meetingId=${dto.meetingId}: ${
+                err instanceof Error ? err.message : String(err)
+              }`,
+            );
+          });
       }
 
       if (this.usageLedgerService && targetStatus === MeetingStatus.COMPLETED) {

@@ -1136,4 +1136,39 @@ describe('MeetingsService & MeetingsGateway (Multi-Tenant Organization + RBAC)',
       'Precisamos fechar até sexta-feira para entrar no Q4.',
     );
   });
+
+  it('removeById executa exclusão em cascata no S3 (ListObjectsV2 + DeleteObjects) e valida isolamento RBAC/Tenant', async () => {
+    const { service, findFirstMock, prisma } = createService();
+    const deleteMeetingMock = vi.fn().mockResolvedValue({ id: MEETING_ID });
+    (prisma.meeting as unknown as { delete: typeof deleteMeetingMock }).delete =
+      deleteMeetingMock;
+
+    const s3SendMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        Contents: [
+          { Key: `meetings/${OWNER_ID}/${MEETING_ID}/original.mp4` },
+          { Key: `meetings/${OWNER_ID}/${MEETING_ID}/audio.mp3` },
+        ],
+      })
+      .mockResolvedValueOnce({});
+    (service as unknown as { s3: { send: typeof s3SendMock } }).s3 = {
+      send: s3SendMock,
+    };
+
+    // SELLER tentando excluir reunião de outro colega -> 403
+    findFirstMock.mockResolvedValueOnce({ id: MEETING_ID, userId: OWNER_ID });
+    await expect(service.removeById(MEETING_ID, SELLER_A)).rejects.toThrow(
+      ForbiddenException,
+    );
+
+    // MANAGER da mesma org -> limpa S3 e remove no banco
+    findFirstMock.mockResolvedValueOnce({ id: MEETING_ID, userId: OWNER_ID });
+    const res = await service.removeById(MEETING_ID, MANAGER_A);
+    expect(res).toEqual({ deleted: true, s3ObjectsDeleted: 2 });
+    expect(s3SendMock).toHaveBeenCalledTimes(2);
+    expect(deleteMeetingMock).toHaveBeenCalledWith({
+      where: { id: MEETING_ID },
+    });
+  });
 });
