@@ -36,6 +36,10 @@ export class DispatchBotDto {
   @IsOptional()
   @IsISO8601()
   joinAt?: string;
+
+  @IsOptional()
+  @IsBoolean()
+  recordingConsentConfirmed?: boolean;
 }
 
 export class ImportUrlDto {
@@ -52,6 +56,10 @@ export class ImportUrlDto {
   @IsOptional()
   @IsUUID()
   playbookId?: string;
+
+  @IsOptional()
+  @IsBoolean()
+  recordingConsentConfirmed?: boolean;
 }
 
 export class UpdateCalendarPreferencesDto {

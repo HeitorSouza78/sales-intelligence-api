@@ -88,12 +88,12 @@ export class MeetingsController {
   }
 
   @Delete(':id')
-  @HttpCode(HttpStatus.NO_CONTENT)
+  @HttpCode(HttpStatus.OK)
   @UseGuards(JwtAuthGuard)
   remove(
     @Req() req: AuthenticatedRequest,
     @Param('id', ParseUUIDPipe) id: string,
-  ): Promise<void> {
+  ): Promise<{ deleted: true; s3ObjectsDeleted: number }> {
     return this.meetingsService.removeById(id, req.user);
   }
 

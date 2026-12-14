@@ -81,6 +81,13 @@ enum RoleplayDifficulty {
   HARD
 }
 
+enum UsageEventType {
+  MEETING_ANALYSIS
+  FOLLOWUP_EMAIL
+  ROLEPLAY_TURN
+  ROLEPLAY_FINISH
+}
+
 // ─── Models ──────────────────────────────────────────────
 
 model Organization {
@@ -93,10 +100,15 @@ model Organization {
   stripeSubscriptionId String?            @unique
   stripePriceId        String?
   currentPeriodStart   DateTime?
-  currentPeriodEnd     DateTime?
-  cancelAtPeriodEnd    Boolean            @default(false)
-  createdAt            DateTime           @default(now())
-  updatedAt            DateTime           @updatedAt
+  currentPeriodEnd                 DateTime?
+  cancelAtPeriodEnd                Boolean            @default(false)
+  monthlyCostCapBrlCents           Int?
+  processingPaused                 Boolean            @default(false)
+  processingPausedReason           String?
+  retentionDays                    Int                @default(90)
+  recordingConsentPolicyAcceptedAt DateTime?
+  createdAt                        DateTime           @default(now())
+  updatedAt                        DateTime           @updatedAt
 
   users               User[]
   meetings            Meeting[]
@@ -106,6 +118,7 @@ model Organization {
   playbooks           Playbook[]
   calendarConnections CalendarConnection[]
   roleplaySessions    RoleplaySession[]
+  usageLedger         UsageLedger[]
 
   @@map("organizations")
 }
@@ -195,9 +208,12 @@ model Meeting {
   coachingRewrites   Json? // reescritas de coaching [{ topic, timestampSeconds?, whatYouSaid, whatToSayNext, rationale }]
   handoffAudit       Json? // auditoria anti-churn { promises: [...], handoffSummary }
   whatsappKit        Json? // kit WhatsApp { immediateFollowUp, followUp48h, audioScript30s, managerDigest }
-  billedMinutes      Int? // minutos efetivamente contabilizados na franquia ao concluir a análise
-  createdAt          DateTime      @default(now())
-  updatedAt        DateTime      @updatedAt
+  billedMinutes               Int? // minutos efetivamente contabilizados na franquia ao concluir a análise
+  recordingConsentConfirmed   Boolean       @default(false)
+  recordingConsentConfirmedAt DateTime?
+  aiTelemetry                 Json? // telemetria de custos, tokens, latência e promessas descartadas
+  createdAt                   DateTime      @default(now())
+  updatedAt                   DateTime      @updatedAt
 
   organization      Organization      @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   playbook          Playbook?         @relation(fields: [playbookId], references: [id], onDelete: SetNull)
@@ -206,6 +222,7 @@ model Meeting {
   actionItems       ActionItem[]
   webhookDeliveries WebhookDelivery[]
   roleplaySessions  RoleplaySession[]
+  usageLedger       UsageLedger[]
 
   @@index([organizationId, createdAt])
   @@index([playbookId])
@@ -355,4 +372,28 @@ model StripeWebhookEvent {
   processedAt   DateTime @default(now())
 
   @@map("stripe_webhook_events")
+}
+
+model UsageLedger {
+  id                     String         @id @default(uuid()) @db.Uuid
+  organizationId         String         @db.Uuid
+  meetingId              String?        @db.Uuid
+  roleplaySessionId      String?        @db.Uuid
+  eventType              UsageEventType
+  modelId                String?
+  audioSeconds           Int            @default(0)
+  inputTokens            Int            @default(0)
+  outputTokens           Int            @default(0)
+  estimatedCostUsdCents  Float          @default(0)
+  estimatedCostBrlCents  Int            @default(0)
+  stageTimingsMs         Json?
+  discardedPromisesCount Int            @default(0)
+  createdAt              DateTime       @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  meeting      Meeting?     @relation(fields: [meetingId], references: [id], onDelete: SetNull)
+
+  @@index([organizationId, createdAt])
+  @@index([meetingId])
+  @@map("usage_ledger")
 }

@@ -25,6 +25,13 @@ export interface OrganizationUsageSnapshot {
   currentPeriodEnd: Date | null;
   cancelAtPeriodEnd: boolean;
   stripeCustomerId: string | null;
+  monthlyCostCapBrlCents: number | null;
+  costCapBrlCents: number;
+  cycleCostBrlCents: number;
+  processingPaused: boolean;
+  processingPausedReason: string | null;
+  retentionDays: number;
+  recordingConsentPolicyAcceptedAt: Date | null;
   uploadMinutesUsed: number;
   botMinutesUsed: number;
   meetingsCountUsed: number;
@@ -63,6 +70,11 @@ export class QuotaService {
         currentPeriodStart: true,
         currentPeriodEnd: true,
         cancelAtPeriodEnd: true,
+        monthlyCostCapBrlCents: true,
+        processingPaused: true,
+        processingPausedReason: true,
+        retentionDays: true,
+        recordingConsentPolicyAcceptedAt: true,
       },
     });
 
@@ -98,7 +110,7 @@ export class QuotaService {
         ? { gte: periodStart, lt: periodEnd }
         : undefined;
 
-    const [meetings, roleplayCount, usersCount, pendingInvitesCount] =
+    const [meetings, roleplayCount, usersCount, pendingInvitesCount, ledgerRows] =
       await Promise.all([
         this.prisma.meeting.findMany({
           where: {
@@ -127,7 +139,23 @@ export class QuotaService {
             expiresAt: { gt: now },
           },
         }),
+        this.prisma.usageLedger
+          ? this.prisma.usageLedger.findMany({
+              where: {
+                organizationId,
+                ...(dateFilter ? { createdAt: dateFilter } : {}),
+              },
+              select: { estimatedCostBrlCents: true },
+            })
+          : Promise.resolve([]),
       ]);
+
+    const cycleCostBrlCents = ledgerRows.reduce(
+      (sum, row) => sum + (row.estimatedCostBrlCents ?? 0),
+      0,
+    );
+    const costCapBrlCents =
+      org.monthlyCostCapBrlCents ?? planDef.defaultMonthlyCostCapBrlCents;
 
     let uploadMinutesUsed = 0;
     let botMinutesUsed = 0;
@@ -157,6 +185,14 @@ export class QuotaService {
       currentPeriodEnd: periodEnd ?? null,
       cancelAtPeriodEnd: org.cancelAtPeriodEnd,
       stripeCustomerId: org.stripeCustomerId,
+      monthlyCostCapBrlCents: org.monthlyCostCapBrlCents ?? null,
+      costCapBrlCents,
+      cycleCostBrlCents,
+      processingPaused: Boolean(org.processingPaused),
+      processingPausedReason: org.processingPausedReason ?? null,
+      retentionDays: org.retentionDays ?? 90,
+      recordingConsentPolicyAcceptedAt:
+        org.recordingConsentPolicyAcceptedAt ?? null,
       uploadMinutesUsed,
       botMinutesUsed,
       meetingsCountUsed: meetings.length,
@@ -167,6 +203,29 @@ export class QuotaService {
 
   private assertActiveSubscription(snapshot: OrganizationUsageSnapshot): void {
     const now = Date.now();
+    if (snapshot.processingPaused) {
+      throw new PlanLimitException({
+        code: 'ORG_PAUSED',
+        message:
+          snapshot.processingPausedReason ||
+          'O processamento de IA desta organização está temporariamente pausado por proteção financeira. Entre em contato com o suporte ou faça upgrade.',
+        currentPlan: snapshot.plan,
+        requiredPlan: this.nextPlanForUpgrade(snapshot.plan),
+      });
+    }
+
+    if (
+      snapshot.costCapBrlCents > 0 &&
+      snapshot.cycleCostBrlCents >= snapshot.costCapBrlCents
+    ) {
+      throw new PlanLimitException({
+        code: 'COST_CAP_EXCEEDED',
+        message: `O teto mensal de proteção financeira (R$ ${(snapshot.costCapBrlCents / 100).toFixed(2)}) do plano ${snapshot.planDefinition.name} foi atingido neste ciclo.`,
+        currentPlan: snapshot.plan,
+        requiredPlan: this.nextPlanForUpgrade(snapshot.plan),
+      });
+    }
+
     if (
       snapshot.subscriptionStatus === SubscriptionStatus.CANCELED ||
       snapshot.subscriptionStatus === SubscriptionStatus.EXPIRED

@@ -1,15 +1,17 @@
-"""Lambda de transcrição e análise de IA — Motor Comercial V2 (estágio 2 do pipeline).
+"""Lambda de transcrição e análise de IA — Motor Comercial V2.1 (Guardrails + Telemetria).
 
 Fluxo de arquitetura:
     S3 (meetings/{userId}/{meetingId}/audio.mp3)
         -> Transcrição com Diarização em Português do Brasil:
-           1) Deepgram Nova-2 (quando DEEPGRAM_API_KEY estiver configurada)
+           1) Deepgram Nova-2 com mip_opt_out=true (quando DEEPGRAM_API_KEY estiver configurada)
            2) Amazon Transcribe oficial com ShowSpeakerLabels=True (fallback oficial)
-        -> Amazon Bedrock (Motor Comercial V2: complianceScore, type, summary,
-           keywords, actionItems, objections, scorecardResults, talkMetrics,
-           dealHealth, coachingRewrites, handoffAudit e whatsappKit em JSON)
-        -> HTTP POST (urllib.request) para o webhook do backend NestJS
-           com header ``x-webhook-secret``.
+        -> Numeração estável de segmentos (S001, S002, ...)
+        -> Amazon Bedrock (Prompt Comercial V2.1 com citação por segmentIds + verbatimQuote)
+        -> Guardrails determinísticos em Python:
+           - Resolução exata de timestampSeconds a partir do segmentId citado
+           - Verificação literal (>= 70% sobreposição normalizada) em handoffAudit.promises
+           - Descarte obrigatório de promessas não verificadas + telemetria de custos/latência
+        -> HTTP POST (urllib.request) para o webhook do backend NestJS.
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ import re
 import shutil
 import tempfile
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -60,7 +63,7 @@ WEBHOOK_SECRET: Final[str] = os.environ.get("WEBHOOK_SECRET", "").strip()
 DEEPGRAM_API_KEY: Final[str] = os.environ.get("DEEPGRAM_API_KEY", "").strip()
 DEEPGRAM_LISTEN_URL: Final[str] = (
     "https://api.deepgram.com/v1/listen"
-    "?model=nova-2&language=pt-BR&smart_format=true&diarize=true&utterances=true"
+    "?model=nova-2&language=pt-BR&smart_format=true&diarize=true&utterances=true&mip_opt_out=true"
 )
 DEEPGRAM_TIMEOUT_SEC: Final[int] = int(os.environ.get("DEEPGRAM_TIMEOUT_SEC", "120"))
 
@@ -86,6 +89,8 @@ VALID_PROMISE_CATEGORIES: Final[frozenset[str]] = frozenset(
     }
 )
 VALID_RISK_LEVELS: Final[frozenset[str]] = frozenset({"LOW", "MEDIUM", "HIGH"})
+VALID_ACTION_TYPES: Final[frozenset[str]] = frozenset({"OBJECTION", "TASK", "BUDGET"})
+VALID_OBJECTION_SEVERITIES: Final[frozenset[str]] = frozenset({"LOW", "MEDIUM", "HIGH"})
 
 s3_client = boto3.client("s3", region_name=AWS_REGION)
 transcribe_client = boto3.client("transcribe", region_name=AWS_REGION)
@@ -95,6 +100,7 @@ MeetingCategory = Literal["DEMO", "NEGOTIATION", "FOLLOW_UP", "CLOSING"]
 
 
 class TranscriptSegment(TypedDict, total=False):
+    segmentId: str
     startSeconds: float
     endSeconds: float
     speaker: str
@@ -107,12 +113,16 @@ class ObjectionItem(TypedDict, total=False):
     timestampSeconds: int
     severity: Literal["LOW", "MEDIUM", "HIGH"]
     handlingFeedback: str
+    segmentIds: list[str]
+    verbatimQuote: str
+    verified: bool
 
 
 class ActionItemObject(TypedDict, total=False):
     type: Literal["OBJECTION", "TASK", "BUDGET"]
     description: str
     timestampSeconds: int
+    segmentIds: list[str]
 
 
 class ScorecardCriterionResult(TypedDict, total=False):
@@ -124,6 +134,7 @@ class ScorecardCriterionResult(TypedDict, total=False):
     evidence: str
     coachingTip: str
     timestampSeconds: int
+    segmentIds: list[str]
 
 
 class TalkMetrics(TypedDict, total=False):
@@ -154,6 +165,8 @@ class CoachingRewriteItem(TypedDict, total=False):
     whatYouSaid: str
     whatToSayNext: str
     rationale: str
+    segmentIds: list[str]
+    verified: bool
 
 
 class HandoffPromiseItem(TypedDict, total=False):
@@ -168,6 +181,9 @@ class HandoffPromiseItem(TypedDict, total=False):
     timestampSeconds: int
     riskLevel: Literal["LOW", "MEDIUM", "HIGH"]
     alertNote: str
+    segmentIds: list[str]
+    verbatimQuote: str
+    verified: bool
 
 
 class HandoffAudit(TypedDict, total=False):
@@ -180,6 +196,16 @@ class WhatsappKit(TypedDict, total=False):
     followUp48h: str
     audioScript30s: str
     managerDigest: str
+
+
+class AiTelemetry(TypedDict, total=False):
+    sttProvider: str
+    modelId: str
+    deepgramSeconds: int
+    inputTokens: int
+    outputTokens: int
+    discardedUnverifiedPromisesCount: int
+    stageTimingsMs: dict[str, int]
 
 
 class BedrockAnalysisResult(TypedDict, total=False):
@@ -195,6 +221,7 @@ class BedrockAnalysisResult(TypedDict, total=False):
     coachingRewrites: list[CoachingRewriteItem]
     handoffAudit: HandoffAudit
     whatsappKit: WhatsappKit
+    aiTelemetry: AiTelemetry
 
 
 class WebhookPayload(TypedDict, total=False):
@@ -213,6 +240,7 @@ class WebhookPayload(TypedDict, total=False):
     coachingRewrites: list[CoachingRewriteItem]
     handoffAudit: HandoffAudit
     whatsappKit: WhatsappKit
+    aiTelemetry: AiTelemetry
 
 
 @dataclass(frozen=True, slots=True)
@@ -255,7 +283,7 @@ def parse_audio_record(record: dict[str, Any]) -> SourceAudio:
 
 
 # --------------------------------------------------------------------------- #
-# 2. Transcrição de Áudio com Diarização (Deepgram Nova-2 ou Amazon Transcribe)
+# 2. Transcrição de Áudio com Diarização e IDs Estáveis (S001, S002, ...)
 # --------------------------------------------------------------------------- #
 
 
@@ -271,6 +299,16 @@ def _normalize_speaker_label(raw_label: Any) -> str | None:
     if match:
         return f"Speaker {match.group(1)}"
     return text[:80]
+
+
+def assign_segment_ids(segments: list[TranscriptSegment]) -> list[TranscriptSegment]:
+    """Atribui IDs estáveis (S001, S002, ...) a cada segmento da transcrição."""
+    numbered: list[TranscriptSegment] = []
+    for idx, seg in enumerate(segments, start=1):
+        copy_seg: TranscriptSegment = dict(seg)  # type: ignore[assignment]
+        copy_seg["segmentId"] = f"S{idx:03d}"
+        numbered.append(copy_seg)
+    return numbered
 
 
 def _split_chunk_into_segments(
@@ -318,14 +356,14 @@ def _split_chunk_into_segments(
             }
         )
         cursor = end_sec
-    return segments
+    return assign_segment_ids(segments)
 
 
 def transcribe_via_deepgram(
     source: SourceAudio,
     api_key: str,
-) -> tuple[str, list[TranscriptSegment]]:
-    """Baixa audio.mp3 do S3 e transcreve com diarização real via Deepgram Nova-2 (pt-BR)."""
+) -> tuple[str, list[TranscriptSegment], int]:
+    """Baixa audio.mp3 do S3 e transcreve com diarização real via Deepgram Nova-2 (mip_opt_out=true)."""
     workdir = Path(tempfile.mkdtemp(prefix="dg-", dir="/tmp"))
     try:
         mp3_path = workdir / "audio.mp3"
@@ -340,7 +378,7 @@ def transcribe_via_deepgram(
                 "Authorization": f"Token {api_key}",
                 "Content-Type": "audio/mpeg",
                 "Accept": "application/json",
-                "User-Agent": "SalesIntelligence-Lambda/2.0",
+                "User-Agent": "SalesIntelligence-Lambda/2.1",
             },
             method="POST",
         )
@@ -358,6 +396,8 @@ def transcribe_via_deepgram(
             ) from exc
 
         results = payload.get("results") or {}
+        metadata = payload.get("metadata") or {}
+        raw_duration = metadata.get("duration")
         utterances = results.get("utterances") or []
         segments: list[TranscriptSegment] = []
         parts: list[str] = []
@@ -404,12 +444,20 @@ def transcribe_via_deepgram(
                 "Deepgram Nova-2 não identificou fala audível no arquivo de áudio."
             )
 
+        segments = assign_segment_ids(segments)
+        max_end = max((float(s.get("endSeconds", 0.0)) for s in segments), default=0.0)
+        try:
+            audio_seconds = int(round(float(raw_duration))) if raw_duration else int(round(max_end))
+        except (TypeError, ValueError):
+            audio_seconds = int(round(max_end))
+
         logger.info(
-            "Deepgram Nova-2 concluído (%d caracteres, %d segmentos diarizados).",
+            "Deepgram Nova-2 concluído (%d caracteres, %d segmentos diarizados, %ds).",
             len(full_text),
             len(segments),
+            audio_seconds,
         )
-        return full_text, segments
+        return full_text, segments, max(0, audio_seconds)
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
 
@@ -504,12 +552,12 @@ def _extract_transcribe_segments(payload: dict[str, Any]) -> list[TranscriptSegm
             flush()
 
     flush()
-    return segments
+    return assign_segment_ids(segments)
 
 
 def transcribe_via_amazon_transcribe(
     source: SourceAudio,
-) -> tuple[str, list[TranscriptSegment]]:
+) -> tuple[str, list[TranscriptSegment], int]:
     """Transcreve via Amazon Transcribe oficial (pt-BR) com diarização de speakers."""
     job_name = f"meeting-{source.meeting_id}-{uuid.uuid4().hex[:8]}"
     logger.info("Iniciando Amazon Transcribe job=%s media=%s", job_name, source.s3_uri)
@@ -556,7 +604,8 @@ def transcribe_via_amazon_transcribe(
                 )
             if not segments:
                 segments = _split_chunk_into_segments(text, 0.0, 60.0)
-            return text, segments
+            max_end = max((float(s.get("endSeconds", 0.0)) for s in segments), default=0.0)
+            return text, segments, int(round(max_end))
 
         if status == "FAILED":
             reason = job.get("FailureReason", "Motivo desconhecido")
@@ -569,7 +618,7 @@ def transcribe_via_amazon_transcribe(
 
 def transcribe_audio_with_segments(
     source: SourceAudio,
-) -> tuple[str, list[TranscriptSegment]]:
+) -> tuple[str, list[TranscriptSegment], int]:
     """Usa Deepgram Nova-2 quando DEEPGRAM_API_KEY está configurada; caso contrário Amazon Transcribe."""
     api_key = os.environ.get("DEEPGRAM_API_KEY", DEEPGRAM_API_KEY).strip()
     if api_key:
@@ -579,17 +628,101 @@ def transcribe_audio_with_segments(
 
 def transcribe_audio(source: SourceAudio) -> str:
     """Wrapper retrocompatível que retorna apenas o texto transcrito."""
-    text, _ = transcribe_audio_with_segments(source)
+    text, _, _ = transcribe_audio_with_segments(source)
     return text
 
 
 # --------------------------------------------------------------------------- #
-# 3. Análise Comercial V2 com Amazon Bedrock
+# 3. Guardrails Determinísticos: Resolução por segmentId & Verificação Literal
 # --------------------------------------------------------------------------- #
 
 
-VALID_ACTION_TYPES: Final[frozenset[str]] = frozenset({"OBJECTION", "TASK", "BUDGET"})
-VALID_OBJECTION_SEVERITIES: Final[frozenset[str]] = frozenset({"LOW", "MEDIUM", "HIGH"})
+_NON_WORD_RE: Final[re.Pattern[str]] = re.compile(r"[^\w\s]+", re.UNICODE)
+
+
+def normalize_for_match(text: str) -> list[str]:
+    """Normaliza texto para verificação literal (minúsculas, sem acentos, sem pontuação)."""
+    if not text:
+        return []
+    decomposed = unicodedata.normalize("NFKD", text.lower())
+    without_accents = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    cleaned = _NON_WORD_RE.sub(" ", without_accents)
+    return [tok for tok in cleaned.split() if tok]
+
+
+def _normalize_segment_ids(raw_ids: Any, valid_ids: set[str]) -> list[str]:
+    if not isinstance(raw_ids, list):
+        return []
+    resolved: list[str] = []
+    for entry in raw_ids:
+        sid = str(entry or "").strip().upper()
+        if sid in valid_ids and sid not in resolved:
+            resolved.append(sid)
+    return resolved
+
+
+def resolve_timestamp_from_segments(
+    segment_ids: list[str],
+    segment_by_id: dict[str, TranscriptSegment],
+    fallback_raw_ts: Any = None,
+    max_duration_sec: int | None = None,
+) -> int | None:
+    """Resolve timestampSeconds exclusivamente a partir do startSeconds real do primeiro segmentId válido."""
+    for sid in segment_ids:
+        seg = segment_by_id.get(sid)
+        if seg is not None:
+            start = int(round(max(0.0, float(seg.get("startSeconds", 0.0)))))
+            if max_duration_sec is not None and max_duration_sec > 0:
+                return min(start, max_duration_sec)
+            return start
+
+    fallback = _parse_optional_timestamp(fallback_raw_ts)
+    if fallback is not None and max_duration_sec is not None and max_duration_sec > 0:
+        return min(fallback, max_duration_sec)
+    return fallback
+
+
+def verify_literal_quote(
+    verbatim_quote: str,
+    segment_ids: list[str],
+    segments: list[TranscriptSegment],
+    min_overlap: float = 0.70,
+) -> bool:
+    """Verifica se >= 70% dos tokens da citação literal existem nos segmentos citados (±1 vizinho)."""
+    quote_tokens = normalize_for_match(verbatim_quote)
+    if len(quote_tokens) < 2 or not segment_ids or not segments:
+        return False
+
+    index_by_id = {
+        str(seg.get("segmentId", "")).upper(): idx for idx, seg in enumerate(segments)
+    }
+    window_indices: set[int] = set()
+    for sid in segment_ids:
+        idx = index_by_id.get(sid.upper())
+        if idx is None:
+            continue
+        for neighbor in (idx - 1, idx, idx + 1):
+            if 0 <= neighbor < len(segments):
+                window_indices.add(neighbor)
+
+    if not window_indices:
+        return False
+
+    corpus_text = " ".join(
+        str(segments[i].get("text", "")) for i in sorted(window_indices)
+    )
+    corpus_tokens = set(normalize_for_match(corpus_text))
+    if not corpus_tokens:
+        return False
+
+    matched = sum(1 for tok in quote_tokens if tok in corpus_tokens)
+    overlap = matched / len(quote_tokens)
+    return overlap >= min_overlap
+
+
+# --------------------------------------------------------------------------- #
+# 4. Análise Comercial V2.1 com Amazon Bedrock
+# --------------------------------------------------------------------------- #
 
 
 def _parse_optional_timestamp(value: Any) -> int | None:
@@ -624,13 +757,14 @@ def _format_transcript_with_timestamps(
     if not segments:
         return transcript_text
     lines: list[str] = []
-    for seg in segments:
+    for idx, seg in enumerate(segments, start=1):
+        sid = seg.get("segmentId") or f"S{idx:03d}"
         start = float(seg.get("startSeconds", 0))
         speaker = seg.get("speaker")
         text = str(seg.get("text", "")).strip()
         if not text:
             continue
-        prefix = f"[{_format_mm_ss(start)}]"
+        prefix = f"[{sid}] [{_format_mm_ss(start)}]"
         if speaker:
             lines.append(f"{prefix} [{speaker}]: {text}")
         else:
@@ -719,7 +853,13 @@ def _normalize_deal_health(raw: Any) -> DealHealth | None:
     }
 
 
-def _normalize_coaching_rewrites(raw: Any) -> list[CoachingRewriteItem] | None:
+def _normalize_coaching_rewrites(
+    raw: Any,
+    segments: list[TranscriptSegment],
+    segment_by_id: dict[str, TranscriptSegment],
+    valid_ids: set[str],
+    max_duration_sec: int | None,
+) -> list[CoachingRewriteItem] | None:
     if not isinstance(raw, list):
         return None
     rewrites: list[CoachingRewriteItem] = []
@@ -732,23 +872,43 @@ def _normalize_coaching_rewrites(raw: Any) -> list[CoachingRewriteItem] | None:
         rationale = str(entry.get("rationale") or "").strip()[:800]
         if not topic or not what_said or not what_next:
             continue
+        seg_ids = _normalize_segment_ids(entry.get("segmentIds"), valid_ids)
+        ts = resolve_timestamp_from_segments(
+            seg_ids, segment_by_id, entry.get("timestampSeconds"), max_duration_sec
+        )
+        verified = (
+            verify_literal_quote(what_said, seg_ids, segments)
+            if segments and seg_ids
+            else False
+        )
         item: CoachingRewriteItem = {
             "topic": topic,
             "whatYouSaid": what_said,
             "whatToSayNext": what_next,
             "rationale": rationale or "Aumenta clareza de valor e avança o fechamento.",
+            "verified": verified,
         }
-        ts = _parse_optional_timestamp(entry.get("timestampSeconds"))
+        if seg_ids:
+            item["segmentIds"] = seg_ids
         if ts is not None:
             item["timestampSeconds"] = ts
         rewrites.append(item)
     return rewrites or None
 
 
-def _normalize_handoff_audit(raw: Any) -> HandoffAudit | None:
+def _normalize_handoff_audit(
+    raw: Any,
+    segments: list[TranscriptSegment],
+    segment_by_id: dict[str, TranscriptSegment],
+    valid_ids: set[str],
+    max_duration_sec: int | None,
+) -> tuple[HandoffAudit | None, int]:
+    """Normaliza handoffAudit aplicando regra rígida: descarta promessas sem verificação literal."""
     if not isinstance(raw, dict):
-        return None
+        return None, 0
+
     promises: list[HandoffPromiseItem] = []
+    discarded_count = 0
     raw_promises = raw.get("promises")
     if isinstance(raw_promises, list):
         for entry in raw_promises[:25]:
@@ -757,16 +917,36 @@ def _normalize_handoff_audit(raw: Any) -> HandoffAudit | None:
             promise_text = str(entry.get("promise") or "").strip()[:800]
             if not promise_text:
                 continue
+
+            seg_ids = _normalize_segment_ids(entry.get("segmentIds"), valid_ids)
+            verbatim_quote = str(entry.get("verbatimQuote") or "").strip()[:600]
+
+            # Regra rígida anti-alucinação: toda promessa precisa de segmentId válido + citação literal verificada
+            if segments:
+                if not seg_ids or not verify_literal_quote(
+                    verbatim_quote, seg_ids, segments
+                ):
+                    discarded_count += 1
+                    continue
+
             raw_cat = str(entry.get("category") or "OUTRO").strip().upper()
             category = raw_cat if raw_cat in VALID_PROMISE_CATEGORIES else "OUTRO"
             raw_risk = str(entry.get("riskLevel") or "MEDIUM").strip().upper()
             risk = raw_risk if raw_risk in VALID_RISK_LEVELS else "MEDIUM"
+            ts = resolve_timestamp_from_segments(
+                seg_ids, segment_by_id, entry.get("timestampSeconds"), max_duration_sec
+            )
+
             p_item: HandoffPromiseItem = {
                 "category": category,  # type: ignore[typeddict-item]
                 "promise": promise_text,
                 "riskLevel": risk,  # type: ignore[typeddict-item]
+                "verified": True,
             }
-            ts = _parse_optional_timestamp(entry.get("timestampSeconds"))
+            if seg_ids:
+                p_item["segmentIds"] = seg_ids
+            if verbatim_quote:
+                p_item["verbatimQuote"] = verbatim_quote
             if ts is not None:
                 p_item["timestampSeconds"] = ts
             alert_note = str(entry.get("alertNote") or "").strip()[:600]
@@ -776,12 +956,15 @@ def _normalize_handoff_audit(raw: Any) -> HandoffAudit | None:
 
     handoff_summary = str(raw.get("handoffSummary") or "").strip()[:2000]
     if not promises and not handoff_summary:
-        return None
-    return {
-        "promises": promises,
-        "handoffSummary": handoff_summary
-        or "Nenhuma promessa crítica fora do padrão foi identificada nesta reunião.",
-    }
+        return None, discarded_count
+    return (
+        {
+            "promises": promises,
+            "handoffSummary": handoff_summary
+            or "Nenhuma promessa crítica fora do padrão foi verificada nesta reunião.",
+        },
+        discarded_count,
+    )
 
 
 def _normalize_whatsapp_kit(raw: Any) -> WhatsappKit | None:
@@ -801,8 +984,11 @@ def _normalize_whatsapp_kit(raw: Any) -> WhatsappKit | None:
     }
 
 
-def _parse_and_validate_analysis(raw_text: str) -> BedrockAnalysisResult:
-    """Extrai, valida e normaliza o JSON do Motor Comercial V2 retornado pelo Amazon Bedrock."""
+def _parse_and_validate_analysis(
+    raw_text: str,
+    segments: list[TranscriptSegment] | None = None,
+) -> tuple[BedrockAnalysisResult, int]:
+    """Extrai, valida e aplica guardrails determinísticos ao JSON retornado pelo Bedrock."""
     cleaned = raw_text.strip()
     if cleaned.startswith("```"):
         cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
@@ -822,6 +1008,17 @@ def _parse_and_validate_analysis(raw_text: str) -> BedrockAnalysisResult:
 
     if not isinstance(parsed, dict):
         raise PipelineAnalysisError("A resposta do Bedrock não é um objeto JSON.")
+
+    seg_list = assign_segment_ids(segments) if segments else []
+    segment_by_id = {
+        str(s.get("segmentId", "")).upper(): s for s in seg_list if s.get("segmentId")
+    }
+    valid_ids = set(segment_by_id.keys())
+    max_duration_sec = (
+        int(round(max((float(s.get("endSeconds", 0.0)) for s in seg_list), default=0.0)))
+        if seg_list
+        else None
+    )
 
     try:
         score = int(round(float(parsed["complianceScore"])))
@@ -845,9 +1042,7 @@ def _parse_and_validate_analysis(raw_text: str) -> BedrockAnalysisResult:
 
     raw_keywords = parsed.get("keywords")
     if not isinstance(raw_keywords, list):
-        raise PipelineAnalysisError(
-            "Campo 'keywords' deve ser uma lista de strings."
-        )
+        raise PipelineAnalysisError("Campo 'keywords' deve ser uma lista de strings.")
     keywords = [str(kw).strip() for kw in raw_keywords if str(kw).strip()][:5]
     if not keywords:
         raise PipelineAnalysisError("Campo 'keywords' não retornou palavras-chave.")
@@ -867,11 +1062,16 @@ def _parse_and_validate_analysis(raw_text: str) -> BedrockAnalysisResult:
                 continue
             raw_type = str(item.get("type") or "TASK").strip().upper()
             resolved_type = raw_type if raw_type in VALID_ACTION_TYPES else "TASK"
+            seg_ids = _normalize_segment_ids(item.get("segmentIds"), valid_ids)
+            ts = resolve_timestamp_from_segments(
+                seg_ids, segment_by_id, item.get("timestampSeconds"), max_duration_sec
+            )
             ai_obj: ActionItemObject = {
                 "type": resolved_type,  # type: ignore[typeddict-item]
                 "description": desc,
             }
-            ts = _parse_optional_timestamp(item.get("timestampSeconds"))
+            if seg_ids:
+                ai_obj["segmentIds"] = seg_ids
             if ts is not None:
                 ai_obj["timestampSeconds"] = ts
             action_items.append(ai_obj)
@@ -897,13 +1097,27 @@ def _parse_and_validate_analysis(raw_text: str) -> BedrockAnalysisResult:
             raw_sev = str(entry.get("severity") or "MEDIUM").strip().upper()
             severity = raw_sev if raw_sev in VALID_OBJECTION_SEVERITIES else "MEDIUM"
             feedback = str(entry.get("handlingFeedback") or "").strip()[:1000]
-            ts = _parse_optional_timestamp(entry.get("timestampSeconds"))
+            seg_ids = _normalize_segment_ids(entry.get("segmentIds"), valid_ids)
+            verbatim_quote = str(entry.get("verbatimQuote") or "").strip()[:600]
+            ts = resolve_timestamp_from_segments(
+                seg_ids, segment_by_id, entry.get("timestampSeconds"), max_duration_sec
+            )
+            verified = (
+                verify_literal_quote(verbatim_quote, seg_ids, seg_list)
+                if seg_list and seg_ids and verbatim_quote
+                else False
+            )
 
             obj_item: ObjectionItem = {
                 "category": category,
                 "objection": obj_text,
                 "severity": severity,  # type: ignore[typeddict-item]
+                "verified": verified,
             }
+            if seg_ids:
+                obj_item["segmentIds"] = seg_ids
+            if verbatim_quote:
+                obj_item["verbatimQuote"] = verbatim_quote
             if ts is not None:
                 obj_item["timestampSeconds"] = ts
             if feedback:
@@ -927,7 +1141,10 @@ def _parse_and_validate_analysis(raw_text: str) -> BedrockAnalysisResult:
             met = bool(entry.get("met", c_score >= 60))
             evidence = str(entry.get("evidence") or "").strip()[:1000]
             coaching_tip = str(entry.get("coachingTip") or "").strip()[:1000]
-            c_ts = _parse_optional_timestamp(entry.get("timestampSeconds"))
+            seg_ids = _normalize_segment_ids(entry.get("segmentIds"), valid_ids)
+            c_ts = resolve_timestamp_from_segments(
+                seg_ids, segment_by_id, entry.get("timestampSeconds"), max_duration_sec
+            )
 
             item_res: ScorecardCriterionResult = {
                 "criterionId": criterion_id,
@@ -936,6 +1153,8 @@ def _parse_and_validate_analysis(raw_text: str) -> BedrockAnalysisResult:
                 "met": met,
                 "score": c_score,
             }
+            if seg_ids:
+                item_res["segmentIds"] = seg_ids
             if evidence:
                 item_res["evidence"] = evidence
             if coaching_tip:
@@ -947,7 +1166,6 @@ def _parse_and_validate_analysis(raw_text: str) -> BedrockAnalysisResult:
         if normalized_scorecard:
             result["scorecardResults"] = normalized_scorecard
 
-    # Blocos V2 opcionais — normalização defensiva para nunca quebrar o pipeline
     talk_metrics = _normalize_talk_metrics(parsed.get("talkMetrics"))
     if talk_metrics:
         result["talkMetrics"] = talk_metrics
@@ -956,11 +1174,23 @@ def _parse_and_validate_analysis(raw_text: str) -> BedrockAnalysisResult:
     if deal_health:
         result["dealHealth"] = deal_health
 
-    coaching_rewrites = _normalize_coaching_rewrites(parsed.get("coachingRewrites"))
+    coaching_rewrites = _normalize_coaching_rewrites(
+        parsed.get("coachingRewrites"),
+        seg_list,
+        segment_by_id,
+        valid_ids,
+        max_duration_sec,
+    )
     if coaching_rewrites:
         result["coachingRewrites"] = coaching_rewrites
 
-    handoff_audit = _normalize_handoff_audit(parsed.get("handoffAudit"))
+    handoff_audit, discarded_promises = _normalize_handoff_audit(
+        parsed.get("handoffAudit"),
+        seg_list,
+        segment_by_id,
+        valid_ids,
+        max_duration_sec,
+    )
     if handoff_audit:
         result["handoffAudit"] = handoff_audit
 
@@ -968,7 +1198,7 @@ def _parse_and_validate_analysis(raw_text: str) -> BedrockAnalysisResult:
     if whatsapp_kit:
         result["whatsappKit"] = whatsapp_kit
 
-    return result
+    return result, discarded_promises
 
 
 def normalize_plan(raw_plan: str | None) -> str:
@@ -1006,7 +1236,6 @@ def get_audio_metadata(source: SourceAudio) -> tuple[str, str | None]:
 
 
 def get_audio_plan(source: SourceAudio) -> str:
-    """Lê o metadado ``plan`` do objeto audio.mp3 no S3 (fallback seguro: BASIC)."""
     plan, _ = get_audio_metadata(source)
     return plan
 
@@ -1023,7 +1252,7 @@ def fetch_playbook(playbook_id: str) -> dict[str, Any] | None:
             "Accept": "application/json",
             "x-webhook-secret": WEBHOOK_SECRET,
             "ngrok-skip-browser-warning": "true",
-            "User-Agent": "SalesIntelligence-Lambda/2.0",
+            "User-Agent": "SalesIntelligence-Lambda/2.1",
         },
         method="GET",
     )
@@ -1065,15 +1294,12 @@ def resolve_bedrock_model_candidates(plan: str) -> list[str]:
     return candidates
 
 
-def analyze_transcript_with_bedrock(
+def build_v2_prompts(
     transcript_text: str,
-    plan: str = DEFAULT_PLAN,
-    meeting_id: str | None = None,
-    playbook: dict[str, Any] | None = None,
     segments: list[TranscriptSegment] | None = None,
-) -> BedrockAnalysisResult:
-    """Envia a transcrição diarizada [MM:SS] [Speaker X] ao Amazon Bedrock (Prompt Comercial V2)."""
-    resolved_plan = normalize_plan(plan)
+    playbook: dict[str, Any] | None = None,
+) -> tuple[str, str, bool]:
+    """Monta system_prompt e user_prompt do Motor Comercial V2.1 (citação por segmentIds)."""
     criteria_list = (
         playbook.get("criteria")
         if isinstance(playbook, dict) and isinstance(playbook.get("criteria"), list)
@@ -1086,18 +1312,15 @@ def analyze_transcript_with_bedrock(
 
     system_prompt = (
         "Você é um Revenue Architect, Head de Vendas B2B e Auditor de Customer Success no mercado brasileiro. "
-        "Analise a transcrição diarizada da reunião (com marcadores [MM:SS] e [Speaker X]) e extraia inteligência comercial acionável e fiel ao texto.\n"
-        "REGRAS CRÍTICAS:\n"
-        "1. NUNCA invente falas, prazos, valores, objeções ou promessas que não estejam na transcrição.\n"
-        "2. Identifique pelo contexto quem é o VENDEDOR e quem é o PROSPECT/CLIENTE (mapeie em talkMetrics.speakerMapping).\n"
-        "3. Em 'talkMetrics', estime sellerTalkPercent + prospectTalkPercent = 100, longestMonologueSeconds (maior bloco contínuo de fala do vendedor em segundos) e sellerQuestionsCount (perguntas abertas/qualificação feitas pelo vendedor).\n"
-        "4. Em 'dealHealth', classifique o negócio em HOT, WARM ou AT_RISK, estime winProbability (0-100), liste positiveSignals, redFlags e um mutualActionPlan objetivo com responsável (SELLER ou PROSPECT).\n"
-        "5. Em 'coachingRewrites', selecione até 3 momentos-chave reais onde o vendedor poderia ter respondido melhor: cite o que foi dito ('whatYouSaid'), o script exato em pt-BR para usar na próxima ('whatToSayNext'), o motivo ('rationale') e 'timestampSeconds'.\n"
-        "6. Em 'handoffAudit', audite promessas comerciais/técnicas feitas pelo vendedor (prazos, descontos, entregáveis, integrações) com category, riskLevel (LOW/MEDIUM/HIGH), timestampSeconds, alertNote (se houver risco de churn/overpromising) e um handoffSummary pronto para colar no CRM/CS.\n"
-        "7. Em 'whatsappKit', gere mensagens naturais de WhatsApp em pt-BR prontas para uso no mercado brasileiro: immediateFollowUp (pós-call imediato), followUp48h (cobrança elegante sem parecer chato), audioScript30s (roteiro falado de até 30s para áudio de WhatsApp) e managerDigest (resumo executivo em 3 linhas para o gestor).\n"
-        "8. Em 'actionItems', extraia APENAS prazos, valores, orçamentos e tarefas EXPLICITAMENTE ditos, com timestampSeconds.\n"
-        "9. Em 'objections', extraia apenas objeções reais levantadas pelo prospect (ou [] se não houver), com category, severity, timestampSeconds e handlingFeedback.\n"
-        "10. Retorne ESTRITAMENTE um único objeto JSON válido, sem markdown e sem texto fora do JSON."
+        "Analise a transcrição numerada e diarizada (marcadores [S001] [MM:SS] [Speaker X]) e extraia inteligência comercial rigorosamente fiel ao texto.\n"
+        "REGRAS CRÍTICAS ANTI-ALUCINAÇÃO:\n"
+        "1. NUNCA invente falas, prazos, valores, objeções ou promessas que não estejam explicitamente na transcrição.\n"
+        "2. Para CADA item em 'handoffAudit.promises', 'objections', 'coachingRewrites' e 'actionItems', informe 'segmentIds' contendo os IDs exatos (ex.: [\"S004\"]) de onde a evidência foi retirada — NÃO chute timestamps.\n"
+        "3. Para CADA item em 'handoffAudit.promises' e 'objections', informe 'verbatimQuote' com um trecho literal curto copiado diretamente da transcrição.\n"
+        "4. Identifique quem é o VENDEDOR e quem é o CLIENTE em 'talkMetrics.speakerMapping', estimando sellerTalkPercent + prospectTalkPercent = 100.\n"
+        "5. Em 'dealHealth', classifique HOT, WARM ou AT_RISK, winProbability (0..100), positiveSignals, redFlags e mutualActionPlan.\n"
+        "6. Em 'whatsappKit', gere immediateFollowUp, followUp48h, audioScript30s e managerDigest em pt-BR natural.\n"
+        "7. Retorne ESTRITAMENTE um único objeto JSON válido, sem markdown e sem texto fora do JSON."
     )
 
     if has_playbook:
@@ -1115,8 +1338,8 @@ def analyze_transcript_with_bedrock(
             if isinstance(c, dict)
         )
         scorecard_prompt_block = f"""
-Além da análise comercial V2, audite rigorosamente a transcrição segundo o Playbook "{pb_name}" (Metodologia: {pb_methodology}).
-Avalie CADA critério abaixo e inclua o array "scorecardResults" no JSON, calculando "complianceScore" como a média ponderada (pelos pesos) dos critérios:
+Além da análise comercial V2.1, audite rigorosamente a transcrição segundo o Playbook "{pb_name}" (Metodologia: {pb_methodology}).
+Avalie CADA critério abaixo e inclua o array "scorecardResults" no JSON, calculando "complianceScore" como a média ponderada:
 {criteria_lines}
 
 Formato obrigatório de cada item em "scorecardResults":
@@ -1124,11 +1347,11 @@ Formato obrigatório de cada item em "scorecardResults":
   "criterionId": "<exatamente o criterionId informado>",
   "title": "<título do critério>",
   "weight": <inteiro de 1 a 5>,
-  "met": <true se o vendedor cumpriu o critério, false caso contrário>,
+  "met": <true ou false>,
   "score": <inteiro de 0 a 100>,
   "evidence": "<evidência concreta da transcrição>",
   "coachingTip": "<dica prática de coaching em 1 frase>",
-  "timestampSeconds": <inteiro opcional em segundos>
+  "segmentIds": ["S001"]
 }}
 """
         scorecard_json_field = ',\n  "scorecardResults": [ ... ]'
@@ -1136,7 +1359,7 @@ Formato obrigatório de cada item em "scorecardResults":
         scorecard_prompt_block = ""
         scorecard_json_field = ""
 
-    user_prompt = f"""Analise a transcrição diarizada abaixo (marcadores [MM:SS] [Speaker X]).
+    user_prompt = f"""Analise a transcrição numerada e diarizada abaixo ([S001] [MM:SS] [Speaker X]).
 {scorecard_prompt_block}
 Retorne EXATAMENTE este objeto JSON:
 {{
@@ -1148,14 +1371,15 @@ Retorne EXATAMENTE este objeto JSON:
     {{
       "type": "<TASK | BUDGET | OBJECTION>",
       "description": "<orçamento, prazo ou próximo passo literal dito na call>",
-      "timestampSeconds": <inteiro opcional em segundos>
+      "segmentIds": ["S005"]
     }}
   ],
   "objections": [
     {{
       "category": "<Preço / Orçamento | Timing / Prioridade | Concorrência | Decisor / Aprovação | Segurança / Integração | Outro>",
       "objection": "<objeção levantada pelo cliente>",
-      "timestampSeconds": <inteiro opcional em segundos>,
+      "segmentIds": ["S002"],
+      "verbatimQuote": "<trecho literal exato da transcrição>",
       "severity": "<LOW | MEDIUM | HIGH>",
       "handlingFeedback": "<avaliação do contorno ou sugestão prática>"
     }}
@@ -1176,15 +1400,15 @@ Retorne EXATAMENTE este objeto JSON:
       {{
         "step": "<próximo passo acordado>",
         "owner": "<SELLER | PROSPECT>",
-        "dueDateText": "<prazo mencionado, ex.: sexta-feira>"
+        "dueDateText": "<prazo mencionado>"
       }}
     ]
   }},
   "coachingRewrites": [
     {{
-      "topic": "<tema do momento, ex.: Defesa de Preço>",
-      "timestampSeconds": <inteiro opcional em segundos>,
-      "whatYouSaid": "<trecho resumido do que o vendedor disse>",
+      "topic": "<tema do momento>",
+      "segmentIds": ["S003"],
+      "whatYouSaid": "<fala real do vendedor>",
       "whatToSayNext": "<script pronto em pt-BR para usar na próxima call>",
       "rationale": "<por que esta resposta converte melhor>"
     }}
@@ -1194,18 +1418,19 @@ Retorne EXATAMENTE este objeto JSON:
       {{
         "category": "<PRAZO | DESCONTO_PRECO | ESCOPO_ENTREGAVEL | INTEGRACAO_TECNICA | OUTRO>",
         "promise": "<compromisso assumido pelo vendedor>",
-        "timestampSeconds": <inteiro opcional em segundos>,
+        "segmentIds": ["S003"],
+        "verbatimQuote": "<trecho literal exato da transcrição comprovando a promessa>",
         "riskLevel": "<LOW | MEDIUM | HIGH>",
-        "alertNote": "<alerta para CS/Implementação se houver risco>"
+        "alertNote": "<alerta para CS/Implementação>"
       }}
     ],
     "handoffSummary": "<termo conciso de passagem de bastão Vendas -> Onboarding/CS>"
   }},
   "whatsappKit": {{
     "immediateFollowUp": "<mensagem pronta de WhatsApp pós-call imediato>",
-    "followUp48h": "<mensagem de follow-up 48h natural e sem pressão>",
-    "audioScript30s": "<roteiro curto de áudio de 30s para enviar no WhatsApp>",
-    "managerDigest": "<resumo de 3 linhas para enviar ao gestor>"
+    "followUp48h": "<mensagem de follow-up 48h natural>",
+    "audioScript30s": "<roteiro curto de áudio de 30s para WhatsApp>",
+    "managerDigest": "<resumo de 3 linhas para o gestor>"
   }}{scorecard_json_field}
 }}
 
@@ -1214,13 +1439,32 @@ Transcrição da reunião:
 {formatted_transcript}
 \"\"\"
 """
+    return system_prompt, user_prompt, has_playbook
+
+
+def analyze_transcript_with_bedrock(
+    transcript_text: str,
+    plan: str = DEFAULT_PLAN,
+    meeting_id: str | None = None,
+    playbook: dict[str, Any] | None = None,
+    segments: list[TranscriptSegment] | None = None,
+) -> BedrockAnalysisResult:
+    """Envia a transcrição numerada ao Amazon Bedrock, aplica guardrails e coleta telemetria."""
+    resolved_plan = normalize_plan(plan)
+    system_prompt, user_prompt, has_playbook = build_v2_prompts(
+        transcript_text, segments=segments, playbook=playbook
+    )
 
     candidates = resolve_bedrock_model_candidates(resolved_plan)
     max_tokens = 4500 if has_playbook else 4096
 
     raw_text = ""
     used_model_id = ""
+    input_tokens = 0
+    output_tokens = 0
     last_exc: Exception | None = None
+    t_bedrock_start = time.monotonic()
+
     for model_id in candidates:
         try:
             response = bedrock_runtime.converse(
@@ -1231,6 +1475,9 @@ Transcrição da reunião:
             )
             blocks = response.get("output", {}).get("message", {}).get("content", [])
             raw_text = "".join(b.get("text", "") for b in blocks).strip()
+            usage = response.get("usage") or {}
+            input_tokens = int(usage.get("inputTokens") or 0)
+            output_tokens = int(usage.get("outputTokens") or 0)
             if raw_text:
                 used_model_id = model_id
                 break
@@ -1250,12 +1497,26 @@ Transcrição da reunião:
                 )
             )
 
+    bedrock_ms = int(round((time.monotonic() - t_bedrock_start) * 1000))
+
     if not raw_text:
         raise PipelineAnalysisError(
             f"Não foi possível invocar nenhum modelo no Bedrock: {last_exc}"
         )
 
-    result = _parse_and_validate_analysis(raw_text)
+    result, discarded_promises = _parse_and_validate_analysis(
+        raw_text, segments=segments
+    )
+    result["aiTelemetry"] = {
+        "modelId": used_model_id,
+        "inputTokens": input_tokens,
+        "outputTokens": output_tokens,
+        "discardedUnverifiedPromisesCount": discarded_promises,
+        "stageTimingsMs": {
+            "bedrockMs": bedrock_ms,
+        },
+    }
+
     logger.info(
         json.dumps(
             {
@@ -1263,12 +1524,12 @@ Transcrição da reunião:
                 "meetingId": meeting_id,
                 "plan": resolved_plan,
                 "modelId": used_model_id,
-                "transcriptChars": len(transcript_text),
+                "inputTokens": input_tokens,
+                "outputTokens": output_tokens,
+                "bedrockMs": bedrock_ms,
+                "discardedUnverifiedPromisesCount": discarded_promises,
                 "complianceScore": result["complianceScore"],
                 "meetingType": result["type"],
-                "actionItemsCount": len(result["actionItems"]),
-                "dealStatus": result.get("dealHealth", {}).get("status"),
-                "hasWhatsappKit": "whatsappKit" in result,
             }
         )
     )
@@ -1276,12 +1537,11 @@ Transcrição da reunião:
 
 
 # --------------------------------------------------------------------------- #
-# 4. Envio do Webhook para o Backend NestJS
+# 5. Envio do Webhook para o Backend NestJS
 # --------------------------------------------------------------------------- #
 
 
 def _format_notes(summary: str, keywords: list[str]) -> str:
-    """Formata resumo executivo e palavras-chave para persistência no campo notes."""
     keywords_formatted = ", ".join(keywords)
     return f"Resumo: {summary}\n\nPalavras-chave: {keywords_formatted}"
 
@@ -1325,6 +1585,8 @@ def send_webhook(
         payload["handoffAudit"] = analysis["handoffAudit"]
     if analysis.get("whatsappKit"):
         payload["whatsappKit"] = analysis["whatsappKit"]
+    if analysis.get("aiTelemetry"):
+        payload["aiTelemetry"] = analysis["aiTelemetry"]
 
     body_bytes = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
@@ -1335,7 +1597,7 @@ def send_webhook(
             "Accept": "application/json",
             "x-webhook-secret": WEBHOOK_SECRET,
             "ngrok-skip-browser-warning": "true",
-            "User-Agent": "SalesIntelligence-Lambda/2.0",
+            "User-Agent": "SalesIntelligence-Lambda/2.1",
         },
         method="POST",
     )
@@ -1364,14 +1626,20 @@ def send_webhook(
 
 
 # --------------------------------------------------------------------------- #
-# 5. Handler Principal da Lambda
+# 6. Handler Principal da Lambda
 # --------------------------------------------------------------------------- #
 
 
 def process_audio_record(record: dict[str, Any]) -> str:
+    t_total_start = time.monotonic()
     source = parse_audio_record(record)
     plan, playbook_id = get_audio_metadata(source)
     playbook = fetch_playbook(playbook_id) if playbook_id else None
+    stt_provider = (
+        "deepgram_nova2"
+        if os.environ.get("DEEPGRAM_API_KEY", DEEPGRAM_API_KEY).strip()
+        else "amazon_transcribe"
+    )
     logger.info(
         json.dumps(
             {
@@ -1381,16 +1649,18 @@ def process_audio_record(record: dict[str, Any]) -> str:
                 "plan": plan,
                 "playbookId": playbook_id,
                 "playbookLoaded": playbook is not None,
-                "sttProvider": (
-                    "deepgram_nova2"
-                    if os.environ.get("DEEPGRAM_API_KEY", DEEPGRAM_API_KEY).strip()
-                    else "amazon_transcribe"
-                ),
+                "sttProvider": stt_provider,
                 "key": source.key,
             }
         )
     )
-    transcript_text, transcript_segments = transcribe_audio_with_segments(source)
+
+    t_stt_start = time.monotonic()
+    transcript_text, transcript_segments, audio_seconds = (
+        transcribe_audio_with_segments(source)
+    )
+    transcription_ms = int(round((time.monotonic() - t_stt_start) * 1000))
+
     analysis = analyze_transcript_with_bedrock(
         transcript_text,
         plan=plan,
@@ -1398,15 +1668,22 @@ def process_audio_record(record: dict[str, Any]) -> str:
         playbook=playbook,
         segments=transcript_segments,
     )
+
+    total_ms = int(round((time.monotonic() - t_total_start) * 1000))
+    telemetry: AiTelemetry = dict(analysis.get("aiTelemetry") or {})  # type: ignore[assignment]
+    timings = dict(telemetry.get("stageTimingsMs") or {})
+    timings["transcriptionMs"] = transcription_ms
+    timings["totalMs"] = total_ms
+    telemetry["sttProvider"] = stt_provider
+    telemetry["deepgramSeconds"] = audio_seconds
+    telemetry["stageTimingsMs"] = timings
+    analysis["aiTelemetry"] = telemetry
+
     send_webhook(source, analysis, transcript_segments=transcript_segments)
     return source.meeting_id
 
 
 def extract_s3_records_from_sqs_body(body: str) -> list[dict[str, Any]]:
-    """Extrai registros S3 encapsulados no body de uma mensagem SQS.
-
-    Ignora ``s3:TestEvent`` retornando lista vazia para não enviar falsos erros à DLQ.
-    """
     try:
         payload = json.loads(body)
     except json.JSONDecodeError as exc:
@@ -1426,7 +1703,6 @@ def extract_s3_records_from_sqs_body(body: str) -> list[dict[str, Any]]:
 
 
 def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
-    """Handler híbrido: suporta eventos S3 diretos e lotes SQS (ReportBatchItemFailures)."""
     if event.get("Event") == "s3:TestEvent":
         logger.info("Ignorando evento s3:TestEvent direto.")
         return {"status": "ok", "processedMeetings": []}

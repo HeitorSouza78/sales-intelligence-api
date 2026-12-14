@@ -25,10 +25,11 @@ import {
   CreateInviteDto,
   UpdateMemberRoleDto,
   UpdateOrganizationDto,
+  UpdatePrivacyDto,
 } from './dto/organization.dto.js';
 import { OrganizationsService } from './organizations.service.js';
 
-@Controller('organization')
+@Controller(['organization', 'organizations'])
 export class OrganizationsController {
   constructor(private readonly organizationsService: OrganizationsService) {}
 
@@ -46,6 +47,19 @@ export class OrganizationsController {
     @Body() dto: UpdateOrganizationDto,
   ) {
     return this.organizationsService.updateOrganization(
+      req.user.organizationId,
+      dto,
+    );
+  }
+
+  @Patch('privacy')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.MANAGER)
+  updatePrivacy(
+    @Req() req: AuthenticatedRequest,
+    @Body() dto: UpdatePrivacyDto,
+  ) {
+    return this.organizationsService.updatePrivacy(
       req.user.organizationId,
       dto,
     );

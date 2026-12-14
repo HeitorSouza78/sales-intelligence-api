@@ -5,8 +5,10 @@ import {
 } from '@aws-sdk/client-bedrock-runtime';
 import {
   CopyObjectCommand,
+  DeleteObjectsCommand,
   GetObjectCommand,
   HeadObjectCommand,
+  ListObjectsV2Command,
   PutObjectCommand,
   S3Client,
 } from '@aws-sdk/client-s3';
@@ -32,15 +34,18 @@ import {
   MeetingSource,
   MeetingStatus,
   Prisma,
+  UsageEventType,
   UserRole,
 } from '@prisma/client';
 import type { AuthenticatedUser } from '../auth/jwt-auth.guard.js';
 import { toAwsPlanMeta } from '../billing/plan-catalog.js';
 import { QuotaService } from '../billing/quota.service.js';
+import { UsageLedgerService } from '../billing/usage-ledger.service.js';
 import { WebhookOutboxWorker } from '../integrations/webhook-outbox.worker.js';
 import { WebhooksService } from '../integrations/webhooks.service.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import {
+  type AiTelemetryDto,
   AwsWebhookDto,
   type CoachingRewriteDto,
   type DealHealthDto,
@@ -155,6 +160,9 @@ export interface MeetingDetailResponse {
   coachingRewrites: CoachingRewriteDto[] | null;
   handoffAudit: HandoffAuditDto | null;
   whatsappKit: WhatsappKitDto | null;
+  aiTelemetry: AiTelemetryDto | null;
+  recordingConsentConfirmed: boolean;
+  recordingConsentConfirmedAt: Date | null;
   createdAt: Date;
   updatedAt: Date;
   complianceScore: {
@@ -243,6 +251,13 @@ function parseWhatsappKit(
   return raw as unknown as WhatsappKitDto;
 }
 
+function parseAiTelemetry(
+  raw: Prisma.JsonValue | null | undefined,
+): AiTelemetryDto | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  return raw as unknown as AiTelemetryDto;
+}
+
 function parseFollowUpEmail(
   raw: Prisma.JsonValue | null | undefined,
 ): FollowUpEmailStored | null {
@@ -282,6 +297,7 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
     @Optional() bedrockClient?: BedrockRuntimeClient,
     @Optional() private readonly webhookOutboxWorker?: WebhookOutboxWorker,
     @Optional() private readonly quotaService?: QuotaService,
+    @Optional() private readonly usageLedgerService?: UsageLedgerService,
   ) {
     this.bucket = config.getOrThrow<string>('S3_BUCKET_NAME');
     const awsRegion = config.getOrThrow<string>('AWS_REGION');
@@ -465,7 +481,10 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
-  async removeById(id: string, actor: AuthenticatedUser): Promise<void> {
+  async removeById(
+    id: string,
+    actor: AuthenticatedUser,
+  ): Promise<{ deleted: true; s3ObjectsDeleted: number }> {
     const meeting = await this.prisma.meeting.findFirst({
       where: { id, organizationId: actor.organizationId },
       select: { id: true, userId: true },
@@ -481,9 +500,42 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
       );
     }
 
+    // Exclusão real em cascata no S3 (conformidade LGPD): apaga original.mp4, audio.mp3 e demais artefatos do prefixo
+    const prefix = `meetings/${meeting.userId}/${meeting.id}/`;
+    let s3ObjectsDeleted = 0;
+    try {
+      const listed = await this.s3.send(
+        new ListObjectsV2Command({
+          Bucket: this.bucket,
+          Prefix: prefix,
+        }),
+      );
+      const keys = (listed.Contents ?? [])
+        .map((obj) => obj.Key)
+        .filter((k): k is string => typeof k === 'string' && k.length > 0);
+      if (keys.length > 0) {
+        await this.s3.send(
+          new DeleteObjectsCommand({
+            Bucket: this.bucket,
+            Delete: {
+              Objects: keys.map((Key) => ({ Key })),
+              Quiet: true,
+            },
+          }),
+        );
+        s3ObjectsDeleted = keys.length;
+      }
+    } catch (error) {
+      this.logger.warn(
+        `[LGPD Delete S3] Não foi possível limpar objetos S3 em ${prefix}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+
     await this.prisma.meeting.delete({
       where: { id: meeting.id },
     });
+
+    return { deleted: true, s3ObjectsDeleted };
   }
 
   async reprocessById(
@@ -671,6 +723,9 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
       coachingRewrites: parseCoachingRewrites(meeting.coachingRewrites),
       handoffAudit: parseHandoffAudit(meeting.handoffAudit),
       whatsappKit: parseWhatsappKit(meeting.whatsappKit),
+      aiTelemetry: parseAiTelemetry(meeting.aiTelemetry),
+      recordingConsentConfirmed: Boolean(meeting.recordingConsentConfirmed),
+      recordingConsentConfirmedAt: meeting.recordingConsentConfirmedAt ?? null,
       createdAt: meeting.createdAt,
       updatedAt: meeting.updatedAt,
       complianceScore: meeting.complianceScore
@@ -758,6 +813,12 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
       throw new HttpException(
         'File exceeds the 2GB limit',
         HttpStatus.PAYLOAD_TOO_LARGE,
+      );
+    }
+
+    if (dto.recordingConsentConfirmed === false) {
+      throw new BadRequestException(
+        'É obrigatório confirmar que os participantes foram avisados sobre a gravação desta reunião (LGPD).',
       );
     }
 
@@ -849,6 +910,12 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
           videoUrl: `s3://${this.bucket}/${key}`,
           status: MeetingStatus.PENDING,
           userId: user.id,
+          ...(dto.recordingConsentConfirmed
+            ? {
+                recordingConsentConfirmed: true,
+                recordingConsentConfirmedAt: new Date(),
+              }
+            : {}),
           ...(resolvedPlaybookId ? { playbookId: resolvedPlaybookId } : {}),
         },
       });
@@ -1126,6 +1193,12 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
                       dto.whatsappKit as unknown as Prisma.InputJsonValue,
                   }
                 : {}),
+              ...(dto.aiTelemetry !== undefined
+                ? {
+                    aiTelemetry:
+                      dto.aiTelemetry as unknown as Prisma.InputJsonValue,
+                  }
+                : {}),
             },
           });
 
@@ -1228,6 +1301,35 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
       // Sinal leve em memória para o worker durável do Outbox disparar quase instantaneamente.
       if (enqueuedWebhooks > 0) {
         this.webhookOutboxWorker?.triggerSoon();
+      }
+
+      if (this.usageLedgerService && targetStatus === MeetingStatus.COMPLETED) {
+        const tel = dto.aiTelemetry;
+        const maxEndSec = (dto.transcriptSegments ?? []).reduce(
+          (max, seg) =>
+            typeof seg.endSeconds === 'number' && seg.endSeconds > max
+              ? seg.endSeconds
+              : max,
+          0,
+        );
+        await this.usageLedgerService
+          .recordUsage({
+            organizationId,
+            meetingId: dto.meetingId,
+            eventType: UsageEventType.MEETING_ANALYSIS,
+            modelId: tel?.modelId ?? null,
+            audioSeconds: tel?.deepgramSeconds ?? Math.round(maxEndSec),
+            inputTokens: tel?.inputTokens ?? 0,
+            outputTokens: tel?.outputTokens ?? 0,
+            stageTimingsMs: tel?.stageTimingsMs ?? null,
+            discardedPromisesCount: tel?.discardedUnverifiedPromisesCount ?? 0,
+            checkKillSwitch: true,
+          })
+          .catch((err) => {
+            this.logger.warn(
+              `Falha ao gravar usage_ledger da reunião ${dto.meetingId}: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          });
       }
     } catch (error) {
       if (error instanceof HttpException) throw error;
@@ -1395,6 +1497,19 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
         .map((block) => ('text' in block && typeof block.text === 'string' ? block.text : ''))
         .join('')
         .trim();
+
+      if (this.usageLedgerService) {
+        await this.usageLedgerService
+          .recordUsage({
+            organizationId: actor.organizationId,
+            meetingId: meeting.id,
+            eventType: UsageEventType.FOLLOWUP_EMAIL,
+            modelId,
+            inputTokens: response.usage?.inputTokens ?? 0,
+            outputTokens: response.usage?.outputTokens ?? 0,
+          })
+          .catch(() => undefined);
+      }
     } catch (error) {
       this.logger.error(
         `Falha ao invocar Bedrock (${modelId}) para follow-up da reunião ${id}`,

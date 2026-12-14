@@ -1,8 +1,10 @@
 import { BadRequestException } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import {
   MeetingSource,
   Plan,
   SubscriptionStatus,
+  UsageEventType,
 } from '@prisma/client';
 import { describe, expect, it, vi } from 'vitest';
 import {
@@ -10,9 +12,10 @@ import {
   normalizeCanonicalEmail,
 } from '../auth/email-anti-abuse.js';
 import type { PrismaService } from '../prisma/prisma.service.js';
-import { toAwsPlanMeta } from './plan-catalog.js';
+import { PLAN_CATALOG, toAwsPlanMeta } from './plan-catalog.js';
 import { PlanLimitException } from './plan-limit.exception.js';
 import { QuotaService } from './quota.service.js';
+import { UsageLedgerService } from './usage-ledger.service.js';
 
 const ORG_ID = '00000000-0000-4000-8000-000000000001';
 
@@ -181,5 +184,84 @@ describe('QuotaService (Motor de Quotas Duplas)', () => {
         requiredPlan: 'GROWTH',
       }),
     });
+  });
+
+  it('rebalanceamento SCALE (R$ 997 / 40h Bot / R$ 14 hora extra) e Kill-Switch (ORG_PAUSED / COST_CAP_EXCEEDED)', async () => {
+    expect(PLAN_CATALOG.SCALE.priceMonthlyBrl).toBe(997);
+    expect(PLAN_CATALOG.SCALE.botMinutesPerCycle).toBe(2400);
+    expect(PLAN_CATALOG.SCALE.uploadMinutesPerCycle).toBe(7200);
+    expect(PLAN_CATALOG.SCALE.extraBotHourPriceBrl).toBe(14);
+    expect(PLAN_CATALOG.SCALE.defaultMonthlyCostCapBrlCents).toBe(55000);
+
+    // Organização pausada -> 402 ORG_PAUSED
+    const { service: pausedSvc } = createQuotaService({
+      org: {
+        plan: Plan.GROWTH,
+        subscriptionStatus: SubscriptionStatus.ACTIVE,
+        processingPaused: true,
+        processingPausedReason: 'Kill-switch acionado',
+      },
+    });
+    await expect(
+      pausedSvc.assertCanUploadMeeting(ORG_ID),
+    ).rejects.toMatchObject({
+      status: 402,
+      response: expect.objectContaining({ code: 'ORG_PAUSED' }),
+    });
+
+    // UsageLedgerService contabiliza custo e aciona kill-switch acima de 110% do teto
+    const ledgerCreateMock = vi.fn().mockResolvedValue({});
+    const ledgerFindManyMock = vi
+      .fn()
+      .mockResolvedValue([
+        {
+          estimatedCostBrlCents: 2000,
+          discardedPromisesCount: 1,
+          stageTimingsMs: { totalMs: 6000 },
+        },
+      ]);
+    const orgFindUniqueMock = vi.fn().mockResolvedValue({
+      id: ORG_ID,
+      plan: Plan.TRIAL, // teto R$ 15 (1500c), 110% = 1650c -> 2000c dispara kill-switch
+      monthlyCostCapBrlCents: null,
+      processingPaused: false,
+      currentPeriodStart: null,
+      currentPeriodEnd: null,
+    });
+    const orgUpdateMock = vi.fn().mockResolvedValue({});
+
+    const ledgerPrisma = {
+      usageLedger: {
+        create: ledgerCreateMock,
+        findMany: ledgerFindManyMock,
+      },
+      organization: {
+        findUnique: orgFindUniqueMock,
+        update: orgUpdateMock,
+      },
+    } as unknown as PrismaService;
+    const config = { get: vi.fn(() => '5.50') } as unknown as ConfigService;
+    const ledgerService = new UsageLedgerService(ledgerPrisma, config);
+
+    const res = await ledgerService.recordUsage({
+      organizationId: ORG_ID,
+      eventType: UsageEventType.MEETING_ANALYSIS,
+      modelId: 'us.anthropic.claude-sonnet-4-5-20250929-v1:0',
+      audioSeconds: 1800,
+      inputTokens: 10000,
+      outputTokens: 2000,
+      discardedPromisesCount: 1,
+      checkKillSwitch: true,
+    });
+
+    expect(ledgerCreateMock).toHaveBeenCalledTimes(1);
+    expect(res.estimatedCostBrlCents).toBeGreaterThan(0);
+    expect(res.killSwitchTriggered).toBe(true);
+    expect(orgUpdateMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: ORG_ID },
+        data: expect.objectContaining({ processingPaused: true }),
+      }),
+    );
   });
 });

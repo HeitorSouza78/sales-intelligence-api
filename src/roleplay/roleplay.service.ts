@@ -17,10 +17,12 @@ import {
   Prisma,
   RoleplayDifficulty,
   RoleplayStatus,
+  UsageEventType,
   UserRole,
 } from '@prisma/client';
 import type { AuthenticatedUser } from '../auth/jwt-auth.guard.js';
 import { QuotaService } from '../billing/quota.service.js';
+import { UsageLedgerService } from '../billing/usage-ledger.service.js';
 import type {
   CoachingRewriteDto,
   ObjectionItemDto,
@@ -289,10 +291,12 @@ export class RoleplayService {
     config: ConfigService,
     @Optional() bedrockClient?: BedrockRuntimeClient,
     @Optional() private readonly quotaService?: QuotaService,
+    @Optional() private readonly usageLedgerService?: UsageLedgerService,
   ) {
     const awsRegion = config.get<string>('AWS_REGION') || 'us-east-2';
     const bedrockRegion = config.get<string>('BEDROCK_REGION') || awsRegion;
     this.modelId =
+      config.get<string>('BEDROCK_MODEL_ROLEPLAY') ||
       config.get<string>('BEDROCK_MODEL_BASIC') ||
       config.get<string>('BEDROCK_MODEL_ID') ||
       DEFAULT_ROLEPLAY_MODEL;
@@ -589,6 +593,7 @@ export class RoleplayService {
     const opening = await this.generateProspectOpening(
       scenarioContext,
       difficulty,
+      actor.organizationId,
     );
 
     const initialMessages: RoleplayMessage[] = [
@@ -680,6 +685,8 @@ export class RoleplayService {
       nextHistory,
       nextTurnCount,
       session.maxTurns,
+      actor.organizationId,
+      session.id,
     );
 
     const prospectMsg: RoleplayMessage = {
@@ -752,6 +759,8 @@ export class RoleplayService {
       scenarioContext,
       session.difficulty,
       messages,
+      actor.organizationId,
+      session.id,
     );
 
     const updated = await this.prisma.roleplaySession.update({
@@ -950,6 +959,11 @@ export class RoleplayService {
     userPrompt: string,
     maxTokens = 800,
     temperature = 0.5,
+    ledgerMeta?: {
+      organizationId: string;
+      roleplaySessionId?: string;
+      eventType: UsageEventType;
+    },
   ): Promise<string> {
     const response = await this.bedrock.send(
       new ConverseCommand({
@@ -968,6 +982,19 @@ export class RoleplayService {
       }),
     );
 
+    if (this.usageLedgerService && ledgerMeta) {
+      await this.usageLedgerService
+        .recordUsage({
+          organizationId: ledgerMeta.organizationId,
+          roleplaySessionId: ledgerMeta.roleplaySessionId ?? null,
+          eventType: ledgerMeta.eventType,
+          modelId: this.modelId,
+          inputTokens: response.usage?.inputTokens ?? 0,
+          outputTokens: response.usage?.outputTokens ?? 0,
+        })
+        .catch(() => undefined);
+    }
+
     const blocks = response.output?.message?.content ?? [];
     return blocks
       .map((b) => ('text' in b && typeof b.text === 'string' ? b.text : ''))
@@ -978,6 +1005,7 @@ export class RoleplayService {
   private async generateProspectOpening(
     ctx: RoleplayScenarioContext,
     difficulty: RoleplayDifficulty,
+    organizationId: string,
   ): Promise<{ prospectReply: string; coachHint?: string }> {
     const diffInstruction =
       difficulty === RoleplayDifficulty.HARD
@@ -1004,7 +1032,10 @@ export class RoleplayService {
       .join('\n');
 
     try {
-      const raw = await this.invokeBedrock(systemPrompt, userPrompt, 500, 0.6);
+      const raw = await this.invokeBedrock(systemPrompt, userPrompt, 500, 0.6, {
+        organizationId,
+        eventType: UsageEventType.ROLEPLAY_TURN,
+      });
       const parsed = parseJsonObject(raw);
       const reply =
         parsed && typeof parsed.prospectReply === 'string' && parsed.prospectReply.trim()
@@ -1036,6 +1067,8 @@ export class RoleplayService {
     history: RoleplayMessage[],
     turnCount: number,
     maxTurns: number,
+    organizationId: string,
+    roleplaySessionId: string,
   ): Promise<{
     prospectReply: string;
     coachHint?: string;
@@ -1078,7 +1111,11 @@ export class RoleplayService {
       .join('\n');
 
     try {
-      const raw = await this.invokeBedrock(systemPrompt, userPrompt, 650, 0.55);
+      const raw = await this.invokeBedrock(systemPrompt, userPrompt, 650, 0.55, {
+        organizationId,
+        roleplaySessionId,
+        eventType: UsageEventType.ROLEPLAY_TURN,
+      });
       const parsed = parseJsonObject(raw);
       const reply =
         parsed && typeof parsed.prospectReply === 'string' && parsed.prospectReply.trim()
@@ -1111,6 +1148,8 @@ export class RoleplayService {
     ctx: RoleplayScenarioContext,
     difficulty: RoleplayDifficulty,
     history: RoleplayMessage[],
+    organizationId: string,
+    roleplaySessionId: string,
   ): Promise<RoleplayEvaluation> {
     const criteria = ctx.criteria ?? [];
     const criteriaBlock =
@@ -1142,7 +1181,11 @@ export class RoleplayService {
     ].join('\n');
 
     try {
-      const raw = await this.invokeBedrock(systemPrompt, userPrompt, 1200, 0.2);
+      const raw = await this.invokeBedrock(systemPrompt, userPrompt, 1200, 0.2, {
+        organizationId,
+        roleplaySessionId,
+        eventType: UsageEventType.ROLEPLAY_FINISH,
+      });
       const parsed = parseJsonObject(raw);
       if (parsed) {
         const overallScore = clampInt(parsed.overallScore, 0, 100, 72);

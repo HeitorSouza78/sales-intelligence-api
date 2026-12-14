@@ -15,6 +15,7 @@ import type {
   CreateInviteDto,
   UpdateMemberRoleDto,
   UpdateOrganizationDto,
+  UpdatePrivacyDto,
 } from './dto/organization.dto.js';
 
 const INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 dias
@@ -125,6 +126,32 @@ export class OrganizationsService {
       },
     });
     return updated;
+  }
+
+  async updatePrivacy(
+    organizationId: string,
+    dto: UpdatePrivacyDto,
+  ): Promise<{
+    id: string;
+    retentionDays: number;
+    recordingConsentPolicyAcceptedAt: Date | null;
+  }> {
+    return this.prisma.organization.update({
+      where: { id: organizationId },
+      data: {
+        ...(dto.retentionDays !== undefined
+          ? { retentionDays: dto.retentionDays }
+          : {}),
+        ...(dto.acceptConsentPolicy
+          ? { recordingConsentPolicyAcceptedAt: new Date() }
+          : {}),
+      },
+      select: {
+        id: true,
+        retentionDays: true,
+        recordingConsentPolicyAcceptedAt: true,
+      },
+    });
   }
 
   async listMembersAndInvites(

@@ -4,12 +4,13 @@ import { PrismaModule } from '../prisma/prisma.module.js';
 import { BillingController } from './billing.controller.js';
 import { BillingService } from './billing.service.js';
 import { QuotaService } from './quota.service.js';
+import { UsageLedgerService } from './usage-ledger.service.js';
 
 @Global()
 @Module({
   imports: [PrismaModule, AuthModule],
   controllers: [BillingController],
-  providers: [QuotaService, BillingService],
-  exports: [QuotaService, BillingService],
+  providers: [QuotaService, UsageLedgerService, BillingService],
+  exports: [QuotaService, UsageLedgerService, BillingService],
 })
 export class BillingModule {}

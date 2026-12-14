@@ -5,7 +5,9 @@ export type PlanLimitErrorCode =
   | 'TRIAL_EXPIRED'
   | 'QUOTA_EXCEEDED'
   | 'FEATURE_NOT_IN_PLAN'
-  | 'SEAT_LIMIT_REACHED';
+  | 'SEAT_LIMIT_REACHED'
+  | 'COST_CAP_EXCEEDED'
+  | 'ORG_PAUSED';
 
 export interface PlanLimitErrorPayload {
   statusCode: number;

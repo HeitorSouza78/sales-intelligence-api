@@ -395,6 +395,11 @@ export class CaptureService {
     actor: AuthenticatedUser,
     dto: DispatchBotDto,
   ): Promise<DispatchedBotResponse> {
+    if (dto.recordingConsentConfirmed === false) {
+      throw new BadRequestException(
+        'É obrigatório confirmar que os participantes foram avisados sobre a gravação desta reunião (LGPD).',
+      );
+    }
     await this.quotaService?.assertCanUseBot(actor.organizationId);
     const source = detectMeetingPlatform(dto.meetingUrl);
 
@@ -488,6 +493,12 @@ export class CaptureService {
         organizationId: user.organizationId,
         userId: user.id,
         title: resolvedTitle,
+        ...(dto.recordingConsentConfirmed
+          ? {
+              recordingConsentConfirmed: true,
+              recordingConsentConfirmedAt: new Date(),
+            }
+          : {}),
         scheduledAt,
         videoUrl: `s3://${this.bucket}/${key}`,
         status: MeetingStatus.PENDING,
@@ -624,6 +635,11 @@ export class CaptureService {
     actor: AuthenticatedUser,
     dto: ImportUrlDto,
   ): Promise<ImportedUrlResponse> {
+    if (dto.recordingConsentConfirmed === false) {
+      throw new BadRequestException(
+        'É obrigatório confirmar que os participantes foram avisados sobre a gravação desta reunião (LGPD).',
+      );
+    }
     await this.quotaService?.assertCanUploadMeeting(actor.organizationId);
     // Valida anti-SSRF sincronamente para rejeitar URLs privadas/HTTP já com 400
     await this.assertSafeRecordingUrl(dto.recordingUrl);
@@ -674,6 +690,12 @@ export class CaptureService {
         status: MeetingStatus.PENDING,
         source: MeetingSource.EXTERNAL_URL,
         externalMeetingUrl: dto.recordingUrl.trim(),
+        ...(dto.recordingConsentConfirmed
+          ? {
+              recordingConsentConfirmed: true,
+              recordingConsentConfirmedAt: new Date(),
+            }
+          : {}),
         ...(resolvedPlaybookId ? { playbookId: resolvedPlaybookId } : {}),
       },
     });

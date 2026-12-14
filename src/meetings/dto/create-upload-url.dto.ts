@@ -1,5 +1,6 @@
 import { Type } from 'class-transformer';
 import {
+  IsBoolean,
   IsInt,
   IsNotEmpty,
   IsOptional,
@@ -27,6 +28,10 @@ export class CreateUploadUrlDto {
   @IsOptional()
   @IsUUID()
   playbookId?: string;
+
+  @IsOptional()
+  @IsBoolean()
+  recordingConsentConfirmed?: boolean;
 }
 
 export interface UploadUrlResponse {

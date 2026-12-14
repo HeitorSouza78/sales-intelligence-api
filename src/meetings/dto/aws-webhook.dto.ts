@@ -61,9 +61,20 @@ export class ActionItemPayloadDto {
   @Min(0)
   @Max(86400)
   timestampSeconds?: number;
+
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(10)
+  @IsString({ each: true })
+  segmentIds?: string[];
 }
 
 export class TranscriptSegmentDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(20)
+  segmentId?: string;
+
   @IsNumber()
   @Min(0)
   @Max(86400)
@@ -110,6 +121,21 @@ export class ObjectionItemDto {
   @IsString()
   @MaxLength(1000)
   handlingFeedback?: string;
+
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(10)
+  @IsString({ each: true })
+  segmentIds?: string[];
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(600)
+  verbatimQuote?: string;
+
+  @IsOptional()
+  @IsBoolean()
+  verified?: boolean;
 }
 
 export class ScorecardCriterionResultDto {
@@ -151,6 +177,12 @@ export class ScorecardCriterionResultDto {
   @Min(0)
   @Max(86400)
   timestampSeconds?: number;
+
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(10)
+  @IsString({ each: true })
+  segmentIds?: string[];
 }
 
 export class TalkMetricsDto {
@@ -246,6 +278,16 @@ export class CoachingRewriteDto {
   @IsNotEmpty()
   @MaxLength(800)
   rationale: string;
+
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(10)
+  @IsString({ each: true })
+  segmentIds?: string[];
+
+  @IsOptional()
+  @IsBoolean()
+  verified?: boolean;
 }
 
 export class HandoffPromiseDto {
@@ -270,6 +312,21 @@ export class HandoffPromiseDto {
   @IsString()
   @MaxLength(600)
   alertNote?: string;
+
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(10)
+  @IsString({ each: true })
+  segmentIds?: string[];
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(600)
+  verbatimQuote?: string;
+
+  @IsOptional()
+  @IsBoolean()
+  verified?: boolean;
 }
 
 export class HandoffAuditDto {
@@ -301,6 +358,43 @@ export class WhatsappKitDto {
   @IsString()
   @MaxLength(2000)
   managerDigest: string;
+}
+
+export class AiTelemetryDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  sttProvider?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(160)
+  modelId?: string;
+
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  @Max(86400)
+  deepgramSeconds?: number;
+
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  inputTokens?: number;
+
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  outputTokens?: number;
+
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  discardedUnverifiedPromisesCount?: number;
+
+  @IsOptional()
+  @IsObject()
+  stageTimingsMs?: Record<string, number>;
 }
 
 export class AwsWebhookDto {
@@ -393,4 +487,9 @@ export class AwsWebhookDto {
   @ValidateNested()
   @Type(() => WhatsappKitDto)
   whatsappKit?: WhatsappKitDto;
+
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => AiTelemetryDto)
+  aiTelemetry?: AiTelemetryDto;
 }

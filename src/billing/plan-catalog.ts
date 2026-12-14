@@ -23,6 +23,8 @@ export interface PlanDefinition {
   uploadMinutesPerCycle: number;
   botMinutesPerCycle: number;
   roleplaySessionsPerCycle: number;
+  defaultMonthlyCostCapBrlCents: number;
+  extraBotHourPriceBrl?: number;
   features: PlanFeatures;
   highlights: string[];
 }
@@ -41,6 +43,7 @@ export const PLAN_CATALOG: Record<CanonicalPlanCode, PlanDefinition> = {
     uploadMinutesPerCycle: 90,
     botMinutesPerCycle: 0,
     roleplaySessionsPerCycle: 3,
+    defaultMonthlyCostCapBrlCents: 1500, // R$ 15
     features: {
       bot: false,
       calendar: false,
@@ -64,6 +67,8 @@ export const PLAN_CATALOG: Record<CanonicalPlanCode, PlanDefinition> = {
     uploadMinutesPerCycle: 900, // 15h
     botMinutesPerCycle: 120, // 2h
     roleplaySessionsPerCycle: 30,
+    defaultMonthlyCostCapBrlCents: 5500, // R$ 55
+    extraBotHourPriceBrl: 14,
     features: {
       bot: true,
       calendar: false,
@@ -87,6 +92,8 @@ export const PLAN_CATALOG: Record<CanonicalPlanCode, PlanDefinition> = {
     uploadMinutesPerCycle: 1500, // 25h
     botMinutesPerCycle: 600, // 10h
     roleplaySessionsPerCycle: 60,
+    defaultMonthlyCostCapBrlCents: 12000, // R$ 120
+    extraBotHourPriceBrl: 14,
     features: {
       bot: true,
       calendar: true,
@@ -111,6 +118,8 @@ export const PLAN_CATALOG: Record<CanonicalPlanCode, PlanDefinition> = {
     uploadMinutesPerCycle: 3000, // 50h
     botMinutesPerCycle: 1500, // 25h
     roleplaySessionsPerCycle: 150,
+    defaultMonthlyCostCapBrlCents: 24000, // R$ 240
+    extraBotHourPriceBrl: 14,
     features: {
       bot: true,
       calendar: true,
@@ -129,11 +138,13 @@ export const PLAN_CATALOG: Record<CanonicalPlanCode, PlanDefinition> = {
   SCALE: {
     code: 'SCALE',
     name: 'Scale',
-    priceMonthlyBrl: 797,
+    priceMonthlyBrl: 997,
     maxUsers: 15,
     uploadMinutesPerCycle: 7200, // 120h
-    botMinutesPerCycle: 3600, // 60h
+    botMinutesPerCycle: 2400, // 40h
     roleplaySessionsPerCycle: 400,
+    defaultMonthlyCostCapBrlCents: 55000, // R$ 550
+    extraBotHourPriceBrl: 14,
     features: {
       bot: true,
       calendar: true,
@@ -144,9 +155,9 @@ export const PLAN_CATALOG: Record<CanonicalPlanCode, PlanDefinition> = {
       enterpriseModel: true,
     },
     highlights: [
-      'Até 15 usuários · 120h/mês Upload + 60h/mês Bot',
+      'Até 15 usuários · 120h/mês Upload + 40h/mês Bot',
       'IA Enterprise (Claude Sonnet 4.5) no Bedrock',
-      'Coaching + Webhooks Outbox + 400 Roleplays/mês',
+      'Hora extra de Bot: R$ 14/h · 400 Roleplays/mês',
     ],
   },
 };

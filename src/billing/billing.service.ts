@@ -7,7 +7,7 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { Plan, Prisma, SubscriptionStatus } from '@prisma/client';
+import { Plan, Prisma, SubscriptionStatus, UserRole } from '@prisma/client';
 import Stripe from 'stripe';
 import type { AuthenticatedUser } from '../auth/jwt-auth.guard.js';
 import { PrismaService } from '../prisma/prisma.service.js';
@@ -20,6 +20,18 @@ import {
   type PlanFeatures,
 } from './plan-catalog.js';
 import { QuotaService } from './quota.service.js';
+import { UsageLedgerService } from './usage-ledger.service.js';
+
+export interface BillingObservability {
+  cycleCostBrlCents: number;
+  costCapBrlCents: number;
+  processingPaused: boolean;
+  processingPausedReason: string | null;
+  avgTotalProcessingMs: number | null;
+  totalDiscardedUnverifiedPromises: number;
+  retentionDays: number;
+  recordingConsentPolicyAcceptedAt: string | null;
+}
 
 export interface BillingStatusResponse {
   plan: CanonicalPlanCode;
@@ -49,6 +61,7 @@ export interface BillingStatusResponse {
   };
   features: PlanFeatures;
   catalog: PlanDefinition[];
+  observability?: BillingObservability | null;
 }
 
 const DEFAULT_FRONTEND_URL = 'https://sales-intelligence-web-delta.vercel.app';
@@ -108,6 +121,7 @@ export class BillingService {
     private readonly quotaService: QuotaService,
     config: ConfigService,
     @Optional() stripeClient?: Stripe,
+    @Optional() private readonly usageLedgerService?: UsageLedgerService,
   ) {
     const secretKey = (config.get<string>('STRIPE_SECRET_KEY') ?? '').trim();
     this.webhookSecret = (
@@ -135,6 +149,36 @@ export class BillingService {
       actor.organizationId,
     );
     const def = snapshot.planDefinition;
+
+    let observability: BillingObservability | null = null;
+    if (actor.role === UserRole.MANAGER) {
+      const ledgerMetrics = this.usageLedgerService
+        ? await this.usageLedgerService.getCycleObservability(
+            actor.organizationId,
+            snapshot.currentPeriodStart,
+            snapshot.currentPeriodEnd,
+          )
+        : {
+            cycleCostBrlCents: snapshot.cycleCostBrlCents,
+            avgTotalProcessingMs: null,
+            totalDiscardedUnverifiedPromises: 0,
+          };
+
+      observability = {
+        cycleCostBrlCents: ledgerMetrics.cycleCostBrlCents,
+        costCapBrlCents: snapshot.costCapBrlCents,
+        processingPaused: snapshot.processingPaused,
+        processingPausedReason: snapshot.processingPausedReason,
+        avgTotalProcessingMs: ledgerMetrics.avgTotalProcessingMs,
+        totalDiscardedUnverifiedPromises:
+          ledgerMetrics.totalDiscardedUnverifiedPromises,
+        retentionDays: snapshot.retentionDays,
+        recordingConsentPolicyAcceptedAt:
+          snapshot.recordingConsentPolicyAcceptedAt
+            ? snapshot.recordingConsentPolicyAcceptedAt.toISOString()
+            : null,
+      };
+    }
 
     return {
       plan: snapshot.plan,
@@ -170,6 +214,7 @@ export class BillingService {
       },
       features: def.features,
       catalog: PAID_PLANS_ORDER.map((code) => PLAN_CATALOG[code]),
+      observability,
     };
   }
 
