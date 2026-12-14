@@ -9,8 +9,13 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
-import { Plan, Prisma, UserRole } from '@prisma/client';
+import { Plan, Prisma, SubscriptionStatus, UserRole } from '@prisma/client';
+import { TRIAL_DURATION_DAYS } from '../billing/plan-catalog.js';
 import { PrismaService } from '../prisma/prisma.service.js';
+import {
+  assertPermanentEmailDomain,
+  normalizeCanonicalEmail,
+} from './email-anti-abuse.js';
 import {
   ACCESS_TOKEN_TTL_SECONDS,
   type AuthResponse,
@@ -59,8 +64,10 @@ export class AuthService {
   }
 
   async register(dto: RegisterDto): Promise<AuthResponse> {
-    const passwordHash = await hash(dto.password, ARGON2_OPTIONS);
     const normalizedEmail = dto.email.trim().toLowerCase();
+    assertPermanentEmailDomain(normalizedEmail);
+    const canonicalEmail = normalizeCanonicalEmail(normalizedEmail);
+    const passwordHash = await hash(dto.password, ARGON2_OPTIONS);
 
     let user: PublicUser;
     try {
@@ -96,6 +103,7 @@ export class AuthService {
             data: {
               name: dto.name,
               email: normalizedEmail,
+              canonicalEmail,
               passwordHash,
               organizationId: invite.organizationId,
               role: invite.role,
@@ -114,11 +122,16 @@ export class AuthService {
 
         const orgName =
           dto.organizationName?.trim() || `Workspace de ${dto.name.trim()}`;
+        const trialEndsAt = new Date(
+          Date.now() + TRIAL_DURATION_DAYS * 24 * 60 * 60 * 1000,
+        );
 
         const org = await tx.organization.create({
           data: {
             name: orgName,
-            plan: Plan.BASIC,
+            plan: Plan.TRIAL,
+            subscriptionStatus: SubscriptionStatus.TRIALING,
+            trialEndsAt,
           },
           select: { id: true, plan: true },
         });
@@ -127,6 +140,7 @@ export class AuthService {
           data: {
             name: dto.name,
             email: normalizedEmail,
+            canonicalEmail,
             passwordHash,
             organizationId: org.id,
             role: UserRole.MANAGER,

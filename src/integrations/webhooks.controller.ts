@@ -6,6 +6,7 @@ import {
   Get,
   HttpCode,
   HttpStatus,
+  Optional,
   Param,
   ParseUUIDPipe,
   Patch,
@@ -22,6 +23,7 @@ import {
 } from '../auth/jwt-auth.guard.js';
 import { Roles } from '../auth/roles.decorator.js';
 import { RolesGuard } from '../auth/roles.guard.js';
+import { QuotaService } from '../billing/quota.service.js';
 import { CreateWebhookDto, UpdateWebhookDto } from './dto/webhook.dto.js';
 import { WebhooksService } from './webhooks.service.js';
 
@@ -29,13 +31,17 @@ import { WebhooksService } from './webhooks.service.js';
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Roles(UserRole.MANAGER)
 export class WebhooksController {
-  constructor(private readonly webhooksService: WebhooksService) {}
+  constructor(
+    private readonly webhooksService: WebhooksService,
+    @Optional() private readonly quotaService?: QuotaService,
+  ) {}
 
   @Post()
   async create(
     @Req() req: AuthenticatedRequest,
     @Body() dto: CreateWebhookDto,
   ) {
+    await this.quotaService?.assertCanUseWebhooks(req.user.organizationId);
     return this.webhooksService.create(
       req.user.organizationId,
       req.user.id,
@@ -45,6 +51,7 @@ export class WebhooksController {
 
   @Get()
   async findAll(@Req() req: AuthenticatedRequest) {
+    await this.quotaService?.assertCanUseWebhooks(req.user.organizationId);
     return this.webhooksService.findAllByOrganization(req.user.organizationId);
   }
 
@@ -55,6 +62,7 @@ export class WebhooksController {
     @Query('status') rawStatus?: string,
     @Query('limit') rawLimit?: string,
   ) {
+    await this.quotaService?.assertCanUseWebhooks(req.user.organizationId);
     const uuidRegex =
       /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
     if (endpointId && !uuidRegex.test(endpointId)) {

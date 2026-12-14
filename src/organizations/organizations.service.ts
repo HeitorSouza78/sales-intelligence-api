@@ -9,6 +9,7 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { type Plan, UserRole } from '@prisma/client';
 import { hashInviteToken } from '../auth/auth.service.js';
+import { QuotaService } from '../billing/quota.service.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import type {
   CreateInviteDto,
@@ -75,6 +76,7 @@ export class OrganizationsService {
   constructor(
     private readonly prisma: PrismaService,
     @Optional() config?: ConfigService,
+    @Optional() private readonly quotaService?: QuotaService,
   ) {
     const rawFrontendUrl =
       config?.get<string>('FRONTEND_URL') ??
@@ -179,6 +181,7 @@ export class OrganizationsService {
     invitedById: string,
     dto: CreateInviteDto,
   ): Promise<CreatedInviteResponse> {
+    await this.quotaService?.assertCanInviteMember(organizationId);
     const normalizedEmail = dto.email.trim().toLowerCase();
 
     const existingMember = await this.prisma.user.findFirst({

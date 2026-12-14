@@ -35,6 +35,8 @@ import {
   UserRole,
 } from '@prisma/client';
 import type { AuthenticatedUser } from '../auth/jwt-auth.guard.js';
+import { toAwsPlanMeta } from '../billing/plan-catalog.js';
+import { QuotaService } from '../billing/quota.service.js';
 import { WebhookOutboxWorker } from '../integrations/webhook-outbox.worker.js';
 import { WebhooksService } from '../integrations/webhooks.service.js';
 import { PrismaService } from '../prisma/prisma.service.js';
@@ -279,6 +281,7 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
     @Optional() private readonly webhooksService?: WebhooksService,
     @Optional() bedrockClient?: BedrockRuntimeClient,
     @Optional() private readonly webhookOutboxWorker?: WebhookOutboxWorker,
+    @Optional() private readonly quotaService?: QuotaService,
   ) {
     this.bucket = config.getOrThrow<string>('S3_BUCKET_NAME');
     const awsRegion = config.getOrThrow<string>('AWS_REGION');
@@ -524,7 +527,7 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
 
     const plan = meeting.organization.plan;
     const s3Metadata: Record<string, string> = {
-      plan,
+      plan: toAwsPlanMeta(plan),
       ...(meeting.playbookId ? { 'playbook-id': meeting.playbookId } : {}),
     };
     // Preserva rigorosamente o prefixo S3 meetings/{ownerUserId}/{meetingId}/original.mp4
@@ -758,6 +761,8 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
       );
     }
 
+    await this.quotaService?.assertCanUploadMeeting(actor.organizationId);
+
     const user = await this.prisma.user.findUnique({
       where: { id: actor.id },
       select: {
@@ -804,7 +809,7 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
     };
 
     const s3Metadata: Record<string, string> = {
-      plan: resolvedPlan,
+      plan: toAwsPlanMeta(resolvedPlan),
       ...(resolvedPlaybookId ? { 'playbook-id': resolvedPlaybookId } : {}),
     };
 
@@ -943,6 +948,7 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
               coachingRewrites: true,
               handoffAudit: true,
               whatsappKit: true,
+              billedMinutes: true,
               complianceScore: {
                 select: { score: true, notes: true },
               },
@@ -1045,10 +1051,32 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
             };
           }
 
+          const computedBilledMinutes =
+            existing.billedMinutes !== null &&
+            existing.billedMinutes !== undefined
+              ? existing.billedMinutes
+              : targetStatus === MeetingStatus.COMPLETED
+                ? (() => {
+                    const maxEndSec = (dto.transcriptSegments ?? []).reduce(
+                      (max, seg) =>
+                        typeof seg.endSeconds === 'number' &&
+                        seg.endSeconds > max
+                          ? seg.endSeconds
+                          : max,
+                      0,
+                    );
+                    return Math.max(1, Math.ceil(maxEndSec / 60));
+                  })()
+                : null;
+
           await tx.meeting.update({
             where: { id: dto.meetingId },
             data: {
               status: targetStatus,
+              ...(existing.billedMinutes === null &&
+              computedBilledMinutes !== null
+                ? { billedMinutes: computedBilledMinutes }
+                : {}),
               ...(dto.audioUrl ? { audioUrl: dto.audioUrl } : {}),
               ...(dto.scorecardResults !== undefined
                 ? {
@@ -1255,7 +1283,7 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
     }
 
     const modelId =
-      meeting.organization.plan === 'ENTERPRISE'
+      toAwsPlanMeta(meeting.organization.plan) === 'ENTERPRISE'
         ? this.bedrockModelEnterprise
         : this.bedrockModelBasic;
 

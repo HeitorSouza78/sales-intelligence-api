@@ -22,6 +22,8 @@ import {
   Plan,
 } from '@prisma/client';
 import type { AuthenticatedUser } from '../auth/jwt-auth.guard.js';
+import { toAwsPlanMeta } from '../billing/plan-catalog.js';
+import { QuotaService } from '../billing/quota.service.js';
 import {
   decryptWebhookSecret,
   encryptWebhookSecret,
@@ -255,6 +257,7 @@ export class CaptureService {
     @Optional() fetchFn?: FetchFn,
     @Optional() dnsLookupFn?: DnsLookupFn,
     @Optional() s3Uploader?: S3StreamUploaderFn,
+    @Optional() private readonly quotaService?: QuotaService,
   ) {
     this.bucket = config.getOrThrow<string>('S3_BUCKET_NAME');
     const awsRegion = config.getOrThrow<string>('AWS_REGION');
@@ -365,7 +368,7 @@ export class CaptureService {
 
     const key = `meetings/${params.userId}/${params.meetingId}/original.mp4`;
     const metadata: Record<string, string> = {
-      plan: String(params.plan),
+      plan: toAwsPlanMeta(params.plan),
       ...(params.playbookId ? { 'playbook-id': params.playbookId } : {}),
     };
 
@@ -392,6 +395,7 @@ export class CaptureService {
     actor: AuthenticatedUser,
     dto: DispatchBotDto,
   ): Promise<DispatchedBotResponse> {
+    await this.quotaService?.assertCanUseBot(actor.organizationId);
     const source = detectMeetingPlatform(dto.meetingUrl);
 
     if (!this.recallApiKey) {
@@ -620,6 +624,7 @@ export class CaptureService {
     actor: AuthenticatedUser,
     dto: ImportUrlDto,
   ): Promise<ImportedUrlResponse> {
+    await this.quotaService?.assertCanUploadMeeting(actor.organizationId);
     // Valida anti-SSRF sincronamente para rejeitar URLs privadas/HTTP já com 400
     await this.assertSafeRecordingUrl(dto.recordingUrl);
 
@@ -941,6 +946,7 @@ export class CaptureService {
   }
 
   async syncCalendar(actor: AuthenticatedUser): Promise<CalendarSyncResponse> {
+    await this.quotaService?.assertCanUseCalendar(actor.organizationId);
     const conn = await this.prisma.calendarConnection.findFirst({
       where: { userId: actor.id, organizationId: actor.organizationId },
     });

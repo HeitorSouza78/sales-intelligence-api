@@ -2,6 +2,7 @@ import {
   BadRequestException,
   Controller,
   Get,
+  Optional,
   Query,
   Req,
   UseGuards,
@@ -13,6 +14,7 @@ import {
 } from '../auth/jwt-auth.guard.js';
 import { Roles } from '../auth/roles.decorator.js';
 import { RolesGuard } from '../auth/roles.guard.js';
+import { QuotaService } from '../billing/quota.service.js';
 import {
   type CoachingOverviewResponse,
   CoachingService,
@@ -25,14 +27,18 @@ const UUID_REGEX =
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Roles(UserRole.MANAGER)
 export class CoachingController {
-  constructor(private readonly coachingService: CoachingService) {}
+  constructor(
+    private readonly coachingService: CoachingService,
+    @Optional() private readonly quotaService?: QuotaService,
+  ) {}
 
   @Get('overview')
-  getOverview(
+  async getOverview(
     @Req() req: AuthenticatedRequest,
     @Query('days') rawDays?: string,
     @Query('playbookId') playbookId?: string,
   ): Promise<CoachingOverviewResponse> {
+    await this.quotaService?.assertCanUseCoaching(req.user.organizationId);
     let parsedDays: number | undefined;
     if (rawDays !== undefined && rawDays !== '') {
       const num = Number(rawDays);

@@ -232,7 +232,7 @@ describe('AuthService', () => {
     expect(json).not.toContain('$argon2');
     expect(res.user.role).toBe(UserRole.MANAGER);
     expect(res.user.organization.name).toBe('Acme Vendas');
-    expect(res.user.plan).toBe('BASIC');
+    expect(res.user.plan).toBe('TRIAL');
     expect(createMock).toHaveBeenCalledWith(
       expect.objectContaining({ select: PUBLIC_USER_SELECT }),
     );

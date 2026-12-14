@@ -4,6 +4,7 @@ import { ThrottlerModule } from '@nestjs/throttler';
 import { AppController } from './app.controller.js';
 import { AppService } from './app.service.js';
 import { AuthModule } from './auth/auth.module.js';
+import { BillingModule } from './billing/billing.module.js';
 import { CaptureModule } from './capture/capture.module.js';
 import { CoachingModule } from './coaching/coaching.module.js';
 import { IntegrationsModule } from './integrations/integrations.module.js';
@@ -19,6 +20,7 @@ import { RoleplayModule } from './roleplay/roleplay.module.js';
     ThrottlerModule.forRoot([{ ttl: 60000, limit: 30 }]),
     PrismaModule,
     AuthModule,
+    BillingModule,
     OrganizationsModule,
     IntegrationsModule,
     PlaybooksModule,

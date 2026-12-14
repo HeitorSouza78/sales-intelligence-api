@@ -16,6 +16,19 @@ enum UserRole {
 enum Plan {
   BASIC
   ENTERPRISE
+  TRIAL
+  SOLO
+  STARTER
+  GROWTH
+  SCALE
+}
+
+enum SubscriptionStatus {
+  TRIALING
+  ACTIVE
+  PAST_DUE
+  CANCELED
+  EXPIRED
 }
 
 enum MeetingStatus {
@@ -71,11 +84,19 @@ enum RoleplayDifficulty {
 // ─── Models ──────────────────────────────────────────────
 
 model Organization {
-  id        String   @id @default(uuid()) @db.Uuid
-  name      String
-  plan      Plan     @default(BASIC)
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
+  id                   String             @id @default(uuid()) @db.Uuid
+  name                 String
+  plan                 Plan               @default(TRIAL)
+  subscriptionStatus   SubscriptionStatus @default(TRIALING)
+  trialEndsAt          DateTime?
+  stripeCustomerId     String?            @unique
+  stripeSubscriptionId String?            @unique
+  stripePriceId        String?
+  currentPeriodStart   DateTime?
+  currentPeriodEnd     DateTime?
+  cancelAtPeriodEnd    Boolean            @default(false)
+  createdAt            DateTime           @default(now())
+  updatedAt            DateTime           @updatedAt
 
   users               User[]
   meetings            Meeting[]
@@ -132,6 +153,7 @@ model User {
   organizationId   String   @db.Uuid
   name             String
   email            String   @unique
+  canonicalEmail   String?  @unique // normalizado anti-abuso (sem +tag e sem pontos no Gmail)
   passwordHash     String // hash argon2id — NUNCA retornar na API
   refreshTokenHash String? // hash argon2id do refresh token ativo (null = sessão encerrada)
   role             UserRole @default(SELLER)
@@ -173,6 +195,7 @@ model Meeting {
   coachingRewrites   Json? // reescritas de coaching [{ topic, timestampSeconds?, whatYouSaid, whatToSayNext, rationale }]
   handoffAudit       Json? // auditoria anti-churn { promises: [...], handoffSummary }
   whatsappKit        Json? // kit WhatsApp { immediateFollowUp, followUp48h, audioScript30s, managerDigest }
+  billedMinutes      Int? // minutos efetivamente contabilizados na franquia ao concluir a análise
   createdAt          DateTime      @default(now())
   updatedAt        DateTime      @updatedAt
 
@@ -323,4 +346,13 @@ model RoleplaySession {
   @@index([organizationId, status])
   @@index([meetingId])
   @@map("roleplay_sessions")
+}
+
+model StripeWebhookEvent {
+  id            String   @id @default(uuid()) @db.Uuid
+  stripeEventId String   @unique
+  type          String
+  processedAt   DateTime @default(now())
+
+  @@map("stripe_webhook_events")
 }

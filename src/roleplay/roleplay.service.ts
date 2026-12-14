@@ -20,6 +20,7 @@ import {
   UserRole,
 } from '@prisma/client';
 import type { AuthenticatedUser } from '../auth/jwt-auth.guard.js';
+import { QuotaService } from '../billing/quota.service.js';
 import type {
   CoachingRewriteDto,
   ObjectionItemDto,
@@ -287,6 +288,7 @@ export class RoleplayService {
     private readonly prisma: PrismaService,
     config: ConfigService,
     @Optional() bedrockClient?: BedrockRuntimeClient,
+    @Optional() private readonly quotaService?: QuotaService,
   ) {
     const awsRegion = config.get<string>('AWS_REGION') || 'us-east-2';
     const bedrockRegion = config.get<string>('BEDROCK_REGION') || awsRegion;
@@ -452,6 +454,7 @@ export class RoleplayService {
     actor: AuthenticatedUser,
     dto: CreateRoleplaySessionDto,
   ): Promise<RoleplaySessionDetail> {
+    await this.quotaService?.assertCanStartRoleplay(actor.organizationId);
     const difficulty = dto.difficulty ?? RoleplayDifficulty.REALISTIC;
 
     let resolvedMeetingId: string | null = null;
