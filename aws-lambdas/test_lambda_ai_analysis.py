@@ -140,6 +140,37 @@ class TestLambdaAiAnalysisGuardrails(unittest.TestCase):
         self.assertEqual(promises[0]["timestampSeconds"], 35)
         self.assertEqual(promises[0]["segmentIds"], ["S003"])
 
+    def test_detect_audio_content_type_multiformat_for_deepgram(self) -> None:
+        self.assertEqual(mod.detect_audio_content_type("meetings/u/m/audio.ogg"), "audio/ogg")
+        self.assertEqual(mod.detect_audio_content_type("meetings/u/m/audio.m4a"), "audio/mp4")
+        self.assertEqual(mod.detect_audio_content_type("meetings/u/m/audio.opus"), "audio/opus")
+        self.assertEqual(mod.detect_audio_content_type("meetings/u/m/audio.wav"), "audio/wav")
+        self.assertEqual(mod.detect_audio_content_type("meetings/u/m/audio.mp3"), "audio/mpeg")
+        self.assertEqual(mod.detect_audio_content_type("meetings/u/m/audio.webm"), "audio/webm")
+        self.assertEqual(
+            mod.detect_audio_content_type("meetings/u/m/audio.m4a", "audio/x-m4a"),
+            "audio/mp4",
+        )
+
+    def test_extract_s3_records_supports_direct_audio_first_sqs_payload(self) -> None:
+        direct_body = json.dumps(
+            {
+                "bucket": "my-bucket",
+                "key": "meetings/user-1/meet-1/audio.ogg",
+                "meetingId": "meet-1",
+                "userId": "user-1",
+                "plan": "BASIC",
+                "contentType": "audio/ogg",
+            }
+        )
+        records = mod.extract_s3_records_from_sqs_body(direct_body)
+        self.assertEqual(len(records), 1)
+        source = mod.parse_audio_record(records[0])
+        self.assertEqual(source.bucket, "my-bucket")
+        self.assertEqual(source.key, "meetings/user-1/meet-1/audio.ogg")
+        self.assertEqual(source.meeting_id, "meet-1")
+        self.assertEqual(source.content_type, "audio/ogg")
+
 
 if __name__ == "__main__":
     unittest.main()

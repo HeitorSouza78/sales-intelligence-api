@@ -12,6 +12,7 @@ import {
   PutObjectCommand,
   S3Client,
 } from '@aws-sdk/client-s3';
+import { SendMessageCommand, SQSClient } from '@aws-sdk/client-sqs';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import {
   BadRequestException,
@@ -32,6 +33,7 @@ import { ActionsService } from '../actions/actions.service.js';
 import {
   ActionItemType,
   BotStatus,
+  MediaType,
   MeetingSource,
   MeetingStatus,
   Prisma,
@@ -58,7 +60,11 @@ import {
   type WhatsappKitDto,
 } from './dto/aws-webhook.dto.js';
 import {
+  ALLOWED_AUDIO_MIME_TO_EXT,
+  ALLOWED_VIDEO_MIME_TO_EXT,
+  type ConfirmAudioUploadResponse,
   CreateUploadUrlDto,
+  MAX_AUDIO_FILE_SIZE_BYTES,
   MAX_FILE_SIZE_BYTES,
   UploadUrlResponse,
 } from './dto/create-upload-url.dto.js';
@@ -87,6 +93,7 @@ export interface MeetingListItem {
   title: string;
   status: MeetingStatus;
   source: MeetingSource;
+  mediaType: MediaType;
   botStatus: BotStatus | null;
   scheduledAt: Date;
   createdAt: Date;
@@ -144,6 +151,9 @@ export interface MeetingDetailResponse {
   title: string;
   scheduledAt: Date;
   videoUrl: string;
+  mediaUrl: string;
+  mediaType: MediaType;
+  mediaMimeType: string | null;
   audioUrl: string | null;
   status: MeetingStatus;
   source: MeetingSource;
@@ -284,6 +294,8 @@ function parseFollowUpEmail(
 export class MeetingsService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(MeetingsService.name);
   private readonly s3: S3Client;
+  private readonly sqs: SQSClient;
+  private readonly sqsAudioQueueUrl: string;
   private readonly bedrock: BedrockRuntimeClient;
   private readonly bedrockModelBasic: string;
   private readonly bedrockModelEnterprise: string;
@@ -331,6 +343,16 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
       requestChecksumCalculation: 'WHEN_REQUIRED',
       ...credentialsConfig,
     });
+
+    this.sqs = new SQSClient({
+      region: awsRegion,
+      ...credentialsConfig,
+    });
+    this.sqsAudioQueueUrl = (
+      config.get<string>('SQS_AUDIO_QUEUE_URL') ??
+      process.env.SQS_AUDIO_QUEUE_URL ??
+      ''
+    ).trim();
 
     this.bedrock =
       bedrockClient ??
@@ -436,6 +458,7 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
         title: true,
         status: true,
         source: true,
+        mediaType: true,
         botStatus: true,
         scheduledAt: true,
         createdAt: true,
@@ -467,6 +490,7 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
       title: row.title,
       status: row.status,
       source: row.source ?? MeetingSource.MANUAL_UPLOAD,
+      mediaType: row.mediaType ?? MediaType.VIDEO,
       botStatus: row.botStatus ?? null,
       scheduledAt: row.scheduledAt ?? row.createdAt,
       createdAt: row.createdAt,
@@ -692,16 +716,24 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
       );
     }
 
-    const signedVideoUrl = await this.generateReadPresignedUrl(
-      meeting.videoUrl,
-    );
+    const mediaSourceUri =
+      meeting.mediaType === MediaType.AUDIO
+        ? meeting.mediaS3Key
+          ? `s3://${this.bucket}/${meeting.mediaS3Key}`
+          : meeting.audioUrl ||
+            `s3://${this.bucket}/meetings/${meeting.userId}/${meeting.id}/audio.mp3`
+        : meeting.videoUrl;
+    const signedMediaUrl = await this.generateReadPresignedUrl(mediaSourceUri);
 
     return {
       id: meeting.id,
       organizationId: meeting.organizationId,
       title: meeting.title,
       scheduledAt: meeting.scheduledAt,
-      videoUrl: signedVideoUrl,
+      videoUrl: signedMediaUrl,
+      mediaUrl: signedMediaUrl,
+      mediaType: meeting.mediaType ?? MediaType.VIDEO,
+      mediaMimeType: meeting.mediaMimeType ?? null,
       audioUrl: meeting.audioUrl,
       status: meeting.status,
       source: meeting.source ?? MeetingSource.MANUAL_UPLOAD,
@@ -811,17 +843,72 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
     if (!Number.isInteger(dto.fileSize) || dto.fileSize <= 0) {
       throw new BadRequestException('fileSize must be a positive integer');
     }
-    if (dto.fileSize > MAX_FILE_SIZE_BYTES) {
-      throw new HttpException(
-        'File exceeds the 2GB limit',
-        HttpStatus.PAYLOAD_TOO_LARGE,
-      );
-    }
 
-    if (dto.recordingConsentConfirmed === false) {
-      throw new BadRequestException(
-        'É obrigatório confirmar que os participantes foram avisados sobre a gravação desta reunião (LGPD).',
-      );
+    const audioSources = new Set<MeetingSource>([
+      MeetingSource.AUDIO_UPLOAD,
+      MeetingSource.WHATSAPP_AUDIO,
+      MeetingSource.PHONE_CALL_AUDIO,
+    ]);
+    const normalizedMime = (dto.contentType ?? '')
+      .split(';')[0]
+      .trim()
+      .toLowerCase();
+    const isAudioRequest =
+      dto.mediaType === MediaType.AUDIO ||
+      (dto.source !== undefined && audioSources.has(dto.source)) ||
+      normalizedMime.startsWith('audio/');
+
+    let resolvedMediaType: MediaType = MediaType.VIDEO;
+    let resolvedContentType = ALLOWED_CONTENT_TYPE;
+    let resolvedExt = 'mp4';
+    let resolvedSource: MeetingSource = dto.source ?? MeetingSource.MANUAL_UPLOAD;
+
+    if (isAudioRequest) {
+      resolvedMediaType = MediaType.AUDIO;
+      const mimeToUse = normalizedMime || 'audio/mpeg';
+      const ext = ALLOWED_AUDIO_MIME_TO_EXT[mimeToUse];
+      if (!ext) {
+        throw new BadRequestException(
+          `Formato de áudio não suportado (${mimeToUse}). Use MP3, M4A, OGG, OPUS, WAV ou WEBM.`,
+        );
+      }
+      if (dto.fileSize > MAX_AUDIO_FILE_SIZE_BYTES) {
+        throw new BadRequestException(
+          'Arquivo de áudio excede o limite de 200 MB.',
+        );
+      }
+      if (dto.recordingConsentConfirmed !== true) {
+        throw new BadRequestException(
+          'Para captura de áudio sem bot, é obrigatório confirmar o aviso verbal de gravação aos participantes (LGPD).',
+        );
+      }
+      resolvedContentType = mimeToUse;
+      resolvedExt = ext;
+      if (!audioSources.has(resolvedSource)) {
+        resolvedSource = MeetingSource.AUDIO_UPLOAD;
+      }
+    } else {
+      if (dto.fileSize > MAX_FILE_SIZE_BYTES) {
+        throw new HttpException(
+          'File exceeds the 2GB limit',
+          HttpStatus.PAYLOAD_TOO_LARGE,
+        );
+      }
+      if (normalizedMime) {
+        const ext = ALLOWED_VIDEO_MIME_TO_EXT[normalizedMime];
+        if (!ext) {
+          throw new BadRequestException(
+            `Formato de vídeo não suportado (${normalizedMime}). Use MP4 ou WEBM.`,
+          );
+        }
+        resolvedContentType = normalizedMime;
+        resolvedExt = ext;
+      }
+      if (dto.recordingConsentConfirmed === false) {
+        throw new BadRequestException(
+          'É obrigatório confirmar que os participantes foram avisados sobre a gravação desta reunião (LGPD).',
+        );
+      }
     }
 
     await this.quotaService?.assertCanUploadMeeting(actor.organizationId);
@@ -859,13 +946,15 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
 
     const resolvedPlan = user.organization?.plan ?? user.plan;
     const meetingId = randomUUID();
-    // Preserva o prefixo S3 meetings/{userId}/{meetingId}/original.mp4 (contrato com Lambdas AWS).
-    const key = `meetings/${user.id}/${meetingId}/original.mp4`;
-    // O @aws-sdk/s3-request-presigner promove Metadata.plan para a query string
-    // assinada (&x-amz-meta-plan=...). Para playbook-id, usamos unhoistableHeaders
-    // para que o navegador envie x-amz-meta-playbook-id explicitamente via requiredHeaders.
+    // Áudio-First usa audio.{ext} (bypass completo da Lambda 1 / FFmpeg);
+    // Vídeo preserva o prefixo meetings/{userId}/{meetingId}/original.mp4.
+    const key =
+      resolvedMediaType === MediaType.AUDIO
+        ? `meetings/${user.id}/${meetingId}/audio.${resolvedExt}`
+        : `meetings/${user.id}/${meetingId}/original.mp4`;
+
     const requiredHeaders: Record<string, string> = {
-      'Content-Type': ALLOWED_CONTENT_TYPE,
+      'Content-Type': resolvedContentType,
       ...(resolvedPlaybookId
         ? { 'x-amz-meta-playbook-id': resolvedPlaybookId }
         : {}),
@@ -878,14 +967,12 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
 
     let uploadUrl: string;
     try {
-      // ContentType, ContentLength e Metadata (plan e opcionalmente playbook-id) entram
-      // na assinatura SigV4: o S3 rejeita qualquer tentativa de adulterar o plano ou playbook.
       uploadUrl = await getSignedUrl(
         this.s3,
         new PutObjectCommand({
           Bucket: this.bucket,
           Key: key,
-          ContentType: ALLOWED_CONTENT_TYPE,
+          ContentType: resolvedContentType,
           ContentLength: dto.fileSize,
           Metadata: s3Metadata,
         }),
@@ -902,20 +989,29 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
     }
 
     try {
+      const now = new Date();
       // userId e organizationId vêm SEMPRE do JWT/banco; nunca do corpo da requisição.
       await this.prisma.meeting.create({
         data: {
           id: meetingId,
           organizationId: user.organizationId,
           title: dto.title.trim(),
-          scheduledAt: new Date(),
+          scheduledAt: now,
           videoUrl: `s3://${this.bucket}/${key}`,
+          ...(resolvedMediaType === MediaType.AUDIO
+            ? { audioUrl: `s3://${this.bucket}/${key}` }
+            : {}),
+          mediaType: resolvedMediaType,
+          mediaMimeType: resolvedContentType,
+          mediaS3Key: key,
+          source: resolvedSource,
           status: MeetingStatus.PENDING,
           userId: user.id,
           ...(dto.recordingConsentConfirmed
             ? {
                 recordingConsentConfirmed: true,
-                recordingConsentConfirmedAt: new Date(),
+                recordingConsentConfirmedAt: now,
+                consentDisclosureMode: 'VERBAL_DISCLOSURE_CONFIRMED',
               }
             : {}),
           ...(resolvedPlaybookId ? { playbookId: resolvedPlaybookId } : {}),
@@ -935,9 +1031,136 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
     return {
       meetingId,
       uploadUrl,
-      contentType: ALLOWED_CONTENT_TYPE,
+      contentType: resolvedContentType,
       expiresInSeconds: PRESIGNED_URL_TTL_SECONDS,
       requiredHeaders,
+      mediaType: resolvedMediaType,
+      mediaS3Key: key,
+      requiresConfirmDispatch: resolvedMediaType === MediaType.AUDIO,
+    };
+  }
+
+  /**
+   * Confirma o upload direto de áudio no S3 e envia a mensagem diretamente para
+   * a fila SQS da Lambda 2 (AnalyzeMeetingAudio), fazendo bypass completo da Lambda 1 (FFmpeg).
+   */
+  async confirmAudioUpload(
+    id: string,
+    actor: AuthenticatedUser,
+  ): Promise<ConfirmAudioUploadResponse> {
+    const meeting = await this.prisma.meeting.findFirst({
+      where: { id, organizationId: actor.organizationId },
+      select: {
+        id: true,
+        userId: true,
+        organizationId: true,
+        status: true,
+        mediaType: true,
+        mediaMimeType: true,
+        mediaS3Key: true,
+        playbookId: true,
+        organization: { select: { plan: true } },
+      },
+    });
+
+    if (!meeting) {
+      throw new NotFoundException(`Meeting ${id} not found`);
+    }
+
+    if (actor.role !== UserRole.MANAGER && meeting.userId !== actor.id) {
+      throw new ForbiddenException(
+        'Você só tem permissão para confirmar uploads das próprias reuniões.',
+      );
+    }
+
+    if (meeting.mediaType !== MediaType.AUDIO) {
+      throw new BadRequestException(
+        'Este endpoint aplica-se somente a reuniões enviadas no modo Áudio-First.',
+      );
+    }
+
+    // Idempotência: se já foi despachada ou concluída, retorna 200 sem duplicar na SQS
+    if (
+      meeting.status === MeetingStatus.ANALYZING ||
+      meeting.status === MeetingStatus.COMPLETED
+    ) {
+      return {
+        meetingId: meeting.id,
+        dispatched: true,
+        alreadyDispatched: true,
+      };
+    }
+
+    const s3Key =
+      meeting.mediaS3Key || `meetings/${meeting.userId}/${meeting.id}/audio.mp3`;
+
+    let contentLength = 0;
+    try {
+      const head = await this.s3.send(
+        new HeadObjectCommand({
+          Bucket: this.bucket,
+          Key: s3Key,
+        }),
+      );
+      contentLength = Number(head.ContentLength ?? 0);
+    } catch {
+      throw new BadRequestException(
+        'Arquivo de áudio não encontrado no S3. Conclua o upload antes de confirmar o processamento.',
+      );
+    }
+
+    if (contentLength <= 0 || contentLength > MAX_AUDIO_FILE_SIZE_BYTES) {
+      throw new BadRequestException(
+        'Arquivo de áudio inválido ou acima do limite de 200 MB.',
+      );
+    }
+
+    if (!this.sqsAudioQueueUrl) {
+      this.logger.warn(
+        `[Audio-First] SQS_AUDIO_QUEUE_URL não configurada; upload confirmado no S3 sem disparo SQS (meetingId=${meeting.id}).`,
+      );
+      return {
+        meetingId: meeting.id,
+        dispatched: false,
+        reason: 'SQS_NOT_CONFIGURED',
+      };
+    }
+
+    const sqsBody = {
+      Records: [
+        {
+          eventSource: 'aws:s3',
+          s3: {
+            bucket: { name: this.bucket },
+            object: { key: s3Key, size: contentLength },
+          },
+        },
+      ],
+      meetingId: meeting.id,
+      userId: meeting.userId,
+      bucket: this.bucket,
+      key: s3Key,
+      plan: toAwsPlanMeta(meeting.organization?.plan),
+      ...(meeting.playbookId ? { playbookId: meeting.playbookId } : {}),
+      ...(meeting.mediaMimeType ? { contentType: meeting.mediaMimeType } : {}),
+    };
+
+    const sqsRes = await this.sqs.send(
+      new SendMessageCommand({
+        QueueUrl: this.sqsAudioQueueUrl,
+        MessageBody: JSON.stringify(sqsBody),
+      }),
+    );
+
+    await this.prisma.meeting.update({
+      where: { id: meeting.id },
+      data: { status: MeetingStatus.ANALYZING },
+    });
+
+    return {
+      meetingId: meeting.id,
+      dispatched: true,
+      messageId: sqsRes.MessageId,
     };
   }
 

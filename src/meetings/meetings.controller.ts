@@ -20,6 +20,7 @@ import {
 } from '../auth/jwt-auth.guard.js';
 import { AwsWebhookDto } from './dto/aws-webhook.dto.js';
 import {
+  type ConfirmAudioUploadResponse,
   CreateUploadUrlDto,
   UploadUrlResponse,
 } from './dto/create-upload-url.dto.js';
@@ -128,6 +129,17 @@ export class MeetingsController {
     @Body() dto: CreateUploadUrlDto,
   ): Promise<UploadUrlResponse> {
     return this.meetingsService.createUploadUrl(req.user, dto);
+  }
+
+  @Post(':id/confirm-audio-upload')
+  @HttpCode(HttpStatus.OK)
+  @UseGuards(ThrottlerGuard, JwtAuthGuard)
+  @Throttle({ default: { limit: 15, ttl: 60000 } })
+  confirmAudioUpload(
+    @Req() req: AuthenticatedRequest,
+    @Param('id', ParseUUIDPipe) id: string,
+  ): Promise<ConfirmAudioUploadResponse> {
+    return this.meetingsService.confirmAudioUpload(id, req.user);
   }
 
   @Post('webhook/aws')

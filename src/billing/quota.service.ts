@@ -42,6 +42,9 @@ export interface OrganizationUsageSnapshot {
 const UPLOAD_SOURCES: MeetingSource[] = [
   MeetingSource.MANUAL_UPLOAD,
   MeetingSource.EXTERNAL_URL,
+  MeetingSource.AUDIO_UPLOAD,
+  MeetingSource.WHATSAPP_AUDIO,
+  MeetingSource.PHONE_CALL_AUDIO,
 ];
 
 const BOT_SOURCES: MeetingSource[] = [

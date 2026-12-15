@@ -1171,4 +1171,147 @@ describe('MeetingsService & MeetingsGateway (Multi-Tenant Organization + RBAC)',
       where: { id: MEETING_ID },
     });
   });
+
+  it('createUploadUrl Áudio-First gera chave audio.ogg (bypass FFmpeg), exige consentimento e valida MIME/tamanho', async () => {
+    const { service, prisma } = createService();
+    (
+      prisma.user.findUnique as ReturnType<typeof vi.fn>
+    ).mockResolvedValue({
+      id: OWNER_ID,
+      organizationId: ORG_A,
+      plan: Plan.GROWTH,
+      organization: { plan: Plan.GROWTH },
+    });
+    (prisma.meeting.create as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: MEETING_ID,
+    });
+
+    // Sem consentimento -> 400
+    await expect(
+      service.createUploadUrl(MANAGER_A, {
+        title: 'Áudio WhatsApp',
+        fileSize: 1024 * 500,
+        mediaType: 'AUDIO',
+        contentType: 'audio/ogg',
+        source: 'WHATSAPP_AUDIO',
+        recordingConsentConfirmed: false,
+      }),
+    ).rejects.toThrow(BadRequestException);
+
+    // MIME inválido -> 400
+    await expect(
+      service.createUploadUrl(MANAGER_A, {
+        title: 'Áudio Inválido',
+        fileSize: 1024 * 500,
+        mediaType: 'AUDIO',
+        contentType: 'audio/flac',
+        recordingConsentConfirmed: true,
+      }),
+    ).rejects.toThrow(BadRequestException);
+
+    // Acima de 200MB -> 400
+    await expect(
+      service.createUploadUrl(MANAGER_A, {
+        title: 'Áudio Gigante',
+        fileSize: 205 * 1024 * 1024,
+        mediaType: 'AUDIO',
+        contentType: 'audio/ogg',
+        recordingConsentConfirmed: true,
+      }),
+    ).rejects.toThrow(BadRequestException);
+
+    // Áudio válido (.ogg) -> meetings/{uid}/{mid}/audio.ogg + requiresConfirmDispatch=true
+    const res = await service.createUploadUrl(MANAGER_A, {
+      title: 'Áudio WhatsApp Cliente',
+      fileSize: 1024 * 500,
+      mediaType: 'AUDIO',
+      contentType: 'audio/ogg',
+      source: 'WHATSAPP_AUDIO',
+      recordingConsentConfirmed: true,
+    });
+    expect(res.mediaType).toBe('AUDIO');
+    expect(res.requiresConfirmDispatch).toBe(true);
+    expect(res.mediaS3Key).toMatch(/^meetings\/.+\/audio\.ogg$/);
+    expect(res.mediaS3Key).not.toContain('original.mp4');
+  });
+
+  it('confirmAudioUpload valida HeadObject no S3, envia mensagem SQS, é idempotente e respeita RBAC', async () => {
+    const { service, findFirstMock, prisma } = createService();
+    const s3SendMock = vi.fn().mockResolvedValue({ ContentLength: 204800 });
+    const sqsSendMock = vi.fn().mockResolvedValue({ MessageId: 'sqs-msg-1' });
+    const updateMeetingMock = vi.fn().mockResolvedValue({});
+
+    (service as unknown as { s3: { send: typeof s3SendMock } }).s3 = {
+      send: s3SendMock,
+    };
+    (service as unknown as { sqs: { send: typeof sqsSendMock } }).sqs = {
+      send: sqsSendMock,
+    };
+    (
+      service as unknown as { sqsAudioQueueUrl: string }
+    ).sqsAudioQueueUrl = 'https://sqs.us-east-2.amazonaws.com/123/audio-queue';
+    (prisma.meeting as unknown as { update: typeof updateMeetingMock }).update =
+      updateMeetingMock;
+
+    // SELLER tentando confirmar áudio de colega -> 403
+    findFirstMock.mockResolvedValueOnce({
+      id: MEETING_ID,
+      userId: OWNER_ID,
+      organizationId: ORG_A,
+      status: MeetingStatus.PENDING,
+      mediaType: 'AUDIO',
+      mediaMimeType: 'audio/ogg',
+      mediaS3Key: `meetings/${OWNER_ID}/${MEETING_ID}/audio.ogg`,
+      playbookId: null,
+      organization: { plan: Plan.GROWTH },
+    });
+    await expect(
+      service.confirmAudioUpload(MEETING_ID, SELLER_A),
+    ).rejects.toThrow(ForbiddenException);
+
+    // MANAGER confirma -> HeadObject + SendMessage SQS + status ANALYZING
+    findFirstMock.mockResolvedValueOnce({
+      id: MEETING_ID,
+      userId: OWNER_ID,
+      organizationId: ORG_A,
+      status: MeetingStatus.PENDING,
+      mediaType: 'AUDIO',
+      mediaMimeType: 'audio/ogg',
+      mediaS3Key: `meetings/${OWNER_ID}/${MEETING_ID}/audio.ogg`,
+      playbookId: null,
+      organization: { plan: Plan.GROWTH },
+    });
+    const confirmed = await service.confirmAudioUpload(MEETING_ID, MANAGER_A);
+    expect(confirmed).toEqual({
+      meetingId: MEETING_ID,
+      dispatched: true,
+      messageId: 'sqs-msg-1',
+    });
+    expect(s3SendMock).toHaveBeenCalledTimes(1);
+    expect(sqsSendMock).toHaveBeenCalledTimes(1);
+    expect(updateMeetingMock).toHaveBeenCalledWith({
+      where: { id: MEETING_ID },
+      data: { status: MeetingStatus.ANALYZING },
+    });
+
+    // Idempotência: se já ANALYZING, não reenvia para SQS
+    findFirstMock.mockResolvedValueOnce({
+      id: MEETING_ID,
+      userId: OWNER_ID,
+      organizationId: ORG_A,
+      status: MeetingStatus.ANALYZING,
+      mediaType: 'AUDIO',
+      mediaMimeType: 'audio/ogg',
+      mediaS3Key: `meetings/${OWNER_ID}/${MEETING_ID}/audio.ogg`,
+      playbookId: null,
+      organization: { plan: Plan.GROWTH },
+    });
+    const idem = await service.confirmAudioUpload(MEETING_ID, MANAGER_A);
+    expect(idem).toEqual({
+      meetingId: MEETING_ID,
+      dispatched: true,
+      alreadyDispatched: true,
+    });
+    expect(sqsSendMock).toHaveBeenCalledTimes(1);
+  });
 });

@@ -243,12 +243,55 @@ class WebhookPayload(TypedDict, total=False):
     aiTelemetry: AiTelemetry
 
 
+AUDIO_EXTENSION_TO_MIME: Final[dict[str, str]] = {
+    ".mp3": "audio/mpeg",
+    ".m4a": "audio/mp4",
+    ".mp4": "audio/mp4",
+    ".ogg": "audio/ogg",
+    ".opus": "audio/opus",
+    ".wav": "audio/wav",
+    ".webm": "audio/webm",
+}
+
+AUDIO_EXTENSION_TO_TRANSCRIBE_FORMAT: Final[dict[str, str]] = {
+    ".mp3": "mp3",
+    ".m4a": "mp4",
+    ".mp4": "mp4",
+    ".ogg": "ogg",
+    ".opus": "ogg",
+    ".wav": "wav",
+    ".webm": "webm",
+}
+
+
+def detect_audio_content_type(key: str, override_mime: str | None = None) -> str:
+    """Resolve o Content-Type correto para envio ao Deepgram Nova-2 (.mp3/.m4a/.ogg/.opus/.wav/.webm)."""
+    if override_mime:
+        cleaned = override_mime.split(";")[0].strip().lower()
+        if cleaned == "audio/x-m4a":
+            return "audio/mp4"
+        if cleaned == "audio/x-wav":
+            return "audio/wav"
+        if cleaned.startswith("audio/"):
+            return cleaned
+    ext = Path(key).suffix.lower()
+    return AUDIO_EXTENSION_TO_MIME.get(ext, "audio/mpeg")
+
+
+def detect_transcribe_media_format(key: str) -> str:
+    ext = Path(key).suffix.lower()
+    return AUDIO_EXTENSION_TO_TRANSCRIBE_FORMAT.get(ext, "mp3")
+
+
 @dataclass(frozen=True, slots=True)
 class SourceAudio:
     bucket: str
     key: str
     user_id: str
     meeting_id: str
+    content_type: str | None = None
+    plan_override: str | None = None
+    playbook_id_override: str | None = None
 
     @property
     def s3_uri(self) -> str:
@@ -265,10 +308,14 @@ class PipelineAnalysisError(Exception):
 
 
 def parse_audio_record(record: dict[str, Any]) -> SourceAudio:
-    s3_info = record.get("s3", {})
-    bucket = s3_info.get("bucket", {}).get("name", "")
-    raw_key = s3_info.get("object", {}).get("key", "")
-    key = urllib.parse.unquote_plus(raw_key)
+    s3_info = record.get("s3")
+    if isinstance(s3_info, dict) and s3_info.get("bucket"):
+        bucket = s3_info.get("bucket", {}).get("name", "")
+        raw_key = s3_info.get("object", {}).get("key", "")
+        key = urllib.parse.unquote_plus(raw_key)
+    else:
+        bucket = str(record.get("bucket") or "")
+        key = urllib.parse.unquote_plus(str(record.get("key") or record.get("s3Key") or ""))
 
     parts = key.strip("/").split("/")
     if len(parts) < 4 or parts[0] != "meetings":
@@ -277,8 +324,17 @@ def parse_audio_record(record: dict[str, Any]) -> SourceAudio:
     return SourceAudio(
         bucket=bucket,
         key=key,
-        user_id=parts[1],
-        meeting_id=parts[2],
+        user_id=str(record.get("userId") or parts[1]),
+        meeting_id=str(record.get("meetingId") or parts[2]),
+        content_type=str(record.get("contentType")).strip()
+        if record.get("contentType")
+        else None,
+        plan_override=str(record.get("plan")).strip().upper()
+        if record.get("plan")
+        else None,
+        playbook_id_override=str(record.get("playbookId")).strip()
+        if record.get("playbookId")
+        else None,
     )
 
 
@@ -363,22 +419,28 @@ def transcribe_via_deepgram(
     source: SourceAudio,
     api_key: str,
 ) -> tuple[str, list[TranscriptSegment], int]:
-    """Baixa audio.mp3 do S3 e transcreve com diarização real via Deepgram Nova-2 (mip_opt_out=true)."""
+    """Baixa o áudio do S3 (.mp3/.m4a/.ogg/.opus/.wav/.webm) e transcreve com diarização real via Deepgram Nova-2 (mip_opt_out=true)."""
     workdir = Path(tempfile.mkdtemp(prefix="dg-", dir="/tmp"))
     try:
-        mp3_path = workdir / "audio.mp3"
-        logger.info("Baixando áudio do S3 para Deepgram Nova-2: %s", source.s3_uri)
-        s3_client.download_file(source.bucket, source.key, str(mp3_path))
-        audio_bytes = mp3_path.read_bytes()
+        ext = Path(source.key).suffix.lower() or ".mp3"
+        audio_path = workdir / f"audio{ext}"
+        content_type = detect_audio_content_type(source.key, source.content_type)
+        logger.info(
+            "Baixando áudio do S3 para Deepgram Nova-2: %s (Content-Type=%s)",
+            source.s3_uri,
+            content_type,
+        )
+        s3_client.download_file(source.bucket, source.key, str(audio_path))
+        audio_bytes = audio_path.read_bytes()
 
         req = urllib.request.Request(
             url=DEEPGRAM_LISTEN_URL,
             data=audio_bytes,
             headers={
                 "Authorization": f"Token {api_key}",
-                "Content-Type": "audio/mpeg",
+                "Content-Type": content_type,
                 "Accept": "application/json",
-                "User-Agent": "SalesIntelligence-Lambda/2.1",
+                "User-Agent": "SalesIntelligence-Lambda/2.2",
             },
             method="POST",
         )
@@ -566,7 +628,7 @@ def transcribe_via_amazon_transcribe(
         transcribe_client.start_transcription_job(
             TranscriptionJobName=job_name,
             LanguageCode=TRANSCRIBE_LANGUAGE_CODE,
-            MediaFormat="mp3",
+            MediaFormat=detect_transcribe_media_format(source.key),
             Media={"MediaFileUri": source.s3_uri},
             Settings={
                 "ShowSpeakerLabels": True,
@@ -1215,24 +1277,28 @@ _UUID_RE: Final[re.Pattern[str]] = re.compile(
 
 
 def get_audio_metadata(source: SourceAudio) -> tuple[str, str | None]:
-    """Lê os metadados ``plan`` e ``playbook-id`` do objeto audio.mp3 no S3."""
+    """Lê os metadados ``plan`` e ``playbook-id`` do objeto no S3 (com fallback para overrides SQS)."""
     try:
         head = s3_client.head_object(Bucket=source.bucket, Key=source.key)
         metadata = head.get("Metadata") or {}
-        plan = normalize_plan(metadata.get("plan"))
-        raw_playbook = str(metadata.get("playbook-id") or "").strip().lower()
+        plan = normalize_plan(metadata.get("plan") or source.plan_override)
+        raw_playbook = str(
+            metadata.get("playbook-id") or source.playbook_id_override or ""
+        ).strip().lower()
         playbook_id = (
             raw_playbook if raw_playbook and _UUID_RE.fullmatch(raw_playbook) else None
         )
         return plan, playbook_id
     except (ClientError, BotoCoreError) as exc:
         logger.warning(
-            "Falha ao ler metadados de %s (%s). Usando fallback %s.",
+            "Falha ao ler metadados de %s (%s). Usando fallback.",
             source.key,
             exc,
-            DEFAULT_PLAN,
         )
-        return DEFAULT_PLAN, None
+        fallback_plan = normalize_plan(source.plan_override)
+        raw_pb = str(source.playbook_id_override or "").strip().lower()
+        fallback_pb = raw_pb if raw_pb and _UUID_RE.fullmatch(raw_pb) else None
+        return fallback_plan, fallback_pb
 
 
 def get_audio_plan(source: SourceAudio) -> str:
@@ -1697,9 +1763,21 @@ def extract_s3_records_from_sqs_body(body: str) -> list[dict[str, Any]]:
         return []
 
     records = payload.get("Records")
-    if not isinstance(records, list):
-        raise PipelineAnalysisError("Mensagem SQS sem lista 'Records' de eventos S3.")
-    return records
+    if isinstance(records, list):
+        enriched: list[dict[str, Any]] = []
+        for rec in records:
+            if isinstance(rec, dict):
+                merged = dict(rec)
+                for field in ("plan", "playbookId", "contentType", "meetingId", "userId"):
+                    if field not in merged and payload.get(field) is not None:
+                        merged[field] = payload[field]
+                enriched.append(merged)
+        return enriched
+
+    if payload.get("bucket") and (payload.get("key") or payload.get("s3Key")):
+        return [payload]
+
+    raise PipelineAnalysisError("Mensagem SQS sem lista 'Records' nem payload direto de áudio.")
 
 
 def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:

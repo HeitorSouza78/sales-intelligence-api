@@ -51,6 +51,14 @@ enum MeetingSource {
   BOT_ZOOM
   BOT_TEAMS
   EXTERNAL_URL
+  AUDIO_UPLOAD
+  WHATSAPP_AUDIO
+  PHONE_CALL_AUDIO
+}
+
+enum MediaType {
+  VIDEO
+  AUDIO
 }
 
 enum BotStatus {
@@ -229,6 +237,10 @@ model Meeting {
   audioUrl         String? // URL do áudio extraído (preenchido após o processamento)
   status             MeetingStatus @default(PENDING)
   source             MeetingSource @default(MANUAL_UPLOAD)
+  mediaType          MediaType     @default(VIDEO)
+  mediaMimeType      String?
+  mediaS3Key         String?
+  consentDisclosureMode String?
   externalMeetingUrl String? // link original do Google Meet / Zoom / Teams ou URL MP4
   externalBotId      String?       @unique // ID do bot no provedor (ex.: Recall.ai)
   botStatus          BotStatus? // ciclo de vida do bot gravador
