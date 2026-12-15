@@ -37,9 +37,12 @@ import {
   MeetingSource,
   MeetingStatus,
   Prisma,
+  ProposedActionStatus,
+  ProposedActionType,
   UsageEventType,
   UserRole,
 } from '@prisma/client';
+import { SemanticMemoryService } from '../briefings/semantic-memory.service.js';
 import type { AuthenticatedUser } from '../auth/jwt-auth.guard.js';
 import { toAwsPlanMeta } from '../billing/plan-catalog.js';
 import { QuotaService } from '../billing/quota.service.js';
@@ -94,6 +97,9 @@ export interface MeetingListItem {
   status: MeetingStatus;
   source: MeetingSource;
   mediaType: MediaType;
+  isDemo: boolean;
+  prospectAccountId: string | null;
+  prospectAccount: { id: string; name: string; domain: string | null } | null;
   botStatus: BotStatus | null;
   scheduledAt: Date;
   createdAt: Date;
@@ -174,6 +180,10 @@ export interface MeetingDetailResponse {
   aiTelemetry: AiTelemetryDto | null;
   recordingConsentConfirmed: boolean;
   recordingConsentConfirmedAt: Date | null;
+  isDemo: boolean;
+  analyzedAt: Date | null;
+  prospectAccountId: string | null;
+  prospectAccount: { id: string; name: string; domain: string | null } | null;
   createdAt: Date;
   updatedAt: Date;
   complianceScore: {
@@ -312,6 +322,7 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
     @Optional() private readonly quotaService?: QuotaService,
     @Optional() private readonly usageLedgerService?: UsageLedgerService,
     @Optional() private readonly actionsService?: ActionsService,
+    @Optional() private readonly semanticMemory?: SemanticMemoryService,
   ) {
     this.bucket = config.getOrThrow<string>('S3_BUCKET_NAME');
     const awsRegion = config.getOrThrow<string>('AWS_REGION');
@@ -459,6 +470,11 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
         status: true,
         source: true,
         mediaType: true,
+        isDemo: true,
+        prospectAccountId: true,
+        prospectAccount: {
+          select: { id: true, name: true, domain: true },
+        },
         botStatus: true,
         scheduledAt: true,
         createdAt: true,
@@ -491,6 +507,9 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
       status: row.status,
       source: row.source ?? MeetingSource.MANUAL_UPLOAD,
       mediaType: row.mediaType ?? MediaType.VIDEO,
+      isDemo: Boolean(row.isDemo),
+      prospectAccountId: row.prospectAccountId ?? null,
+      prospectAccount: row.prospectAccount ?? null,
       botStatus: row.botStatus ?? null,
       scheduledAt: row.scheduledAt ?? row.createdAt,
       createdAt: row.createdAt,
@@ -699,6 +718,9 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
         playbook: {
           select: { id: true, name: true, methodology: true },
         },
+        prospectAccount: {
+          select: { id: true, name: true, domain: true },
+        },
         complianceScore: true,
         actionItems: {
           orderBy: { createdAt: 'asc' },
@@ -760,6 +782,10 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
       aiTelemetry: parseAiTelemetry(meeting.aiTelemetry),
       recordingConsentConfirmed: Boolean(meeting.recordingConsentConfirmed),
       recordingConsentConfirmedAt: meeting.recordingConsentConfirmedAt ?? null,
+      isDemo: Boolean(meeting.isDemo),
+      analyzedAt: meeting.analyzedAt ?? null,
+      prospectAccountId: meeting.prospectAccountId ?? null,
+      prospectAccount: meeting.prospectAccount ?? null,
       createdAt: meeting.createdAt,
       updatedAt: meeting.updatedAt,
       complianceScore: meeting.complianceScore
@@ -1365,6 +1391,9 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
             where: { id: dto.meetingId },
             data: {
               status: targetStatus,
+              ...(targetStatus === MeetingStatus.COMPLETED
+                ? { analyzedAt: new Date() }
+                : {}),
               ...(existing.billedMinutes === null &&
               computedBilledMinutes !== null
                 ? { billedMinutes: computedBilledMinutes }
@@ -1535,6 +1564,19 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
           .catch((err) => {
             this.logger.warn(
               `Falha ao gerar propostas de ações pós-call para meetingId=${dto.meetingId}: ${
+                err instanceof Error ? err.message : String(err)
+              }`,
+            );
+          });
+      }
+
+      // Indexa transcrição em chunks vetoriais pgvector (degradação graciosa se embedding falhar)
+      if (this.semanticMemory && targetStatus === MeetingStatus.COMPLETED) {
+        await this.semanticMemory
+          .indexMeetingTranscript(dto.meetingId)
+          .catch((err) => {
+            this.logger.warn(
+              `Falha não bloqueante ao indexar memória semântica de meetingId=${dto.meetingId}: ${
                 err instanceof Error ? err.message : String(err)
               }`,
             );
@@ -1776,6 +1818,186 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
     return {
       ...stored,
       cached: false,
+    };
+  }
+
+  /**
+   * Motor de SLA de Próximo Passo (Métrica Norte):
+   * Avalia reuniões COMPLETED (excluindo isDemo=true) dos últimos 30 dias.
+   * Critérios: (1) próximo passo datado e (2) ação/follow-up aprovada em até 60 min após análise.
+   */
+  async getSlaOverview(actor: AuthenticatedUser) {
+    const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+    const nowMs = Date.now();
+
+    const meetings = await this.prisma.meeting.findMany({
+      where: {
+        organizationId: actor.organizationId,
+        status: MeetingStatus.COMPLETED,
+        isDemo: false,
+        createdAt: { gte: thirtyDaysAgo },
+        ...(actor.role === UserRole.SELLER ? { userId: actor.id } : {}),
+      },
+      select: {
+        id: true,
+        title: true,
+        userId: true,
+        analyzedAt: true,
+        updatedAt: true,
+        dealHealth: true,
+        user: { select: { id: true, name: true } },
+        prospectAccount: { select: { name: true } },
+        proposedActions: {
+          select: {
+            id: true,
+            type: true,
+            status: true,
+            approvedAt: true,
+          },
+        },
+      },
+      orderBy: { updatedAt: 'desc' },
+      take: 200,
+    });
+
+    let metCount = 0;
+    let atRiskCount = 0;
+    let breachedCount = 0;
+
+    const pendingAlerts: Array<{
+      meetingId: string;
+      title: string;
+      sellerName: string;
+      prospectAccountName: string | null;
+      analyzedAt: string;
+      minutesSinceAnalysis: number;
+      slaStatus: 'AT_RISK' | 'BREACHED';
+      missingNextStep: boolean;
+      missingApproval: boolean;
+      pendingActionsCount: number;
+    }> = [];
+
+    const sellerStats = new Map<
+      string,
+      {
+        userId: string;
+        sellerName: string;
+        total: number;
+        met: number;
+        breached: number;
+      }
+    >();
+
+    for (const m of meetings) {
+      const refTime = m.analyzedAt ?? m.updatedAt;
+      const minutesSinceAnalysis = Math.max(
+        0,
+        Math.round((nowMs - refTime.getTime()) / 60_000),
+      );
+
+      const dealHealth = parseDealHealth(m.dealHealth);
+      const hasDatedMapStep = Boolean(
+        dealHealth?.mutualActionPlan?.some(
+          (step) =>
+            typeof step.dueDateText === 'string' &&
+            step.dueDateText.trim().length > 0,
+        ),
+      );
+      const hasTaskAction = m.proposedActions.some(
+        (a) =>
+          a.type === ProposedActionType.CRM_CREATE_TASK ||
+          a.type === ProposedActionType.NEXT_MEETING_TASK,
+      );
+      const hasNextStep = hasDatedMapStep || hasTaskAction;
+
+      const hasApprovalWithin1h = m.proposedActions.some((a) => {
+        if (
+          a.status !== ProposedActionStatus.APPROVED &&
+          a.status !== ProposedActionStatus.EXECUTED &&
+          a.status !== ProposedActionStatus.EXECUTING
+        ) {
+          return false;
+        }
+        if (!a.approvedAt) return true;
+        const diffMin = (a.approvedAt.getTime() - refTime.getTime()) / 60_000;
+        return diffMin <= 60;
+      });
+
+      const pendingActionsCount = m.proposedActions.filter(
+        (a) =>
+          a.status === ProposedActionStatus.PROPOSED ||
+          a.status === ProposedActionStatus.FAILED,
+      ).length;
+
+      let slaStatus: 'MET' | 'AT_RISK' | 'BREACHED';
+      if (hasNextStep && hasApprovalWithin1h) {
+        slaStatus = 'MET';
+        metCount += 1;
+      } else if (minutesSinceAnalysis < 60) {
+        slaStatus = 'AT_RISK';
+        atRiskCount += 1;
+        pendingAlerts.push({
+          meetingId: m.id,
+          title: m.title,
+          sellerName: m.user.name,
+          prospectAccountName: m.prospectAccount?.name ?? null,
+          analyzedAt: refTime.toISOString(),
+          minutesSinceAnalysis,
+          slaStatus: 'AT_RISK',
+          missingNextStep: !hasNextStep,
+          missingApproval: !hasApprovalWithin1h,
+          pendingActionsCount,
+        });
+      } else {
+        slaStatus = 'BREACHED';
+        breachedCount += 1;
+        pendingAlerts.push({
+          meetingId: m.id,
+          title: m.title,
+          sellerName: m.user.name,
+          prospectAccountName: m.prospectAccount?.name ?? null,
+          analyzedAt: refTime.toISOString(),
+          minutesSinceAnalysis,
+          slaStatus: 'BREACHED',
+          missingNextStep: !hasNextStep,
+          missingApproval: !hasApprovalWithin1h,
+          pendingActionsCount,
+        });
+      }
+
+      const cur = sellerStats.get(m.userId) ?? {
+        userId: m.userId,
+        sellerName: m.user.name,
+        total: 0,
+        met: 0,
+        breached: 0,
+      };
+      cur.total += 1;
+      if (slaStatus === 'MET') cur.met += 1;
+      if (slaStatus === 'BREACHED') cur.breached += 1;
+      sellerStats.set(m.userId, cur);
+    }
+
+    const totalEvaluated = meetings.length;
+    const northStarPct =
+      totalEvaluated > 0 ? Math.round((metCount / totalEvaluated) * 100) : 100;
+
+    return {
+      northStarPct,
+      totalEvaluated,
+      metCount,
+      atRiskCount,
+      breachedCount,
+      pendingAlerts: pendingAlerts.slice(0, 15),
+      ...(actor.role === UserRole.MANAGER
+        ? {
+            bySeller: Array.from(sellerStats.values()).map((s) => ({
+              ...s,
+              northStarPct:
+                s.total > 0 ? Math.round((s.met / s.total) * 100) : 100,
+            })),
+          }
+        : {}),
     };
   }
 

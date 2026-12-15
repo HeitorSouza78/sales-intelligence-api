@@ -161,6 +161,9 @@ model Organization {
   proposedActions     ProposedAction[]
   approvalTokens      ActionApprovalToken[]
   actionAuditLogs     ActionAuditLog[]
+  prospectAccounts    ProspectAccount[]
+  transcriptChunks    MeetingTranscriptChunk[]
+  preCallBriefings    PreCallBriefing[]
 
   @@map("organizations")
 }
@@ -258,12 +261,16 @@ model Meeting {
   recordingConsentConfirmed   Boolean       @default(false)
   recordingConsentConfirmedAt DateTime?
   aiTelemetry                 Json? // telemetria de custos, tokens, latência e promessas descartadas
+  prospectAccountId           String?       @db.Uuid
+  isDemo                      Boolean       @default(false)
+  analyzedAt                  DateTime?
   createdAt                   DateTime      @default(now())
   updatedAt                   DateTime      @updatedAt
 
-  organization      Organization      @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  playbook          Playbook?         @relation(fields: [playbookId], references: [id], onDelete: SetNull)
-  user              User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  organization      Organization             @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  playbook          Playbook?                @relation(fields: [playbookId], references: [id], onDelete: SetNull)
+  user              User                     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  prospectAccount   ProspectAccount?         @relation(fields: [prospectAccountId], references: [id], onDelete: SetNull)
   complianceScore   ComplianceScore?
   actionItems       ActionItem[]
   webhookDeliveries WebhookDelivery[]
@@ -271,8 +278,10 @@ model Meeting {
   usageLedger       UsageLedger[]
   proposedActions   ProposedAction[]
   approvalTokens    ActionApprovalToken[]
+  transcriptChunks  MeetingTranscriptChunk[]
 
   @@index([organizationId, createdAt])
+  @@index([prospectAccountId])
   @@index([playbookId])
   @@index([userId])
   @@index([status])
@@ -548,4 +557,67 @@ model ActionAuditLog {
 
   @@index([actionId, createdAt])
   @@map("action_audit_logs")
+}
+
+model ProspectAccount {
+  id                  String    @id @default(uuid()) @db.Uuid
+  organizationId      String    @db.Uuid
+  name                String
+  domain              String?
+  primaryContactEmail String?
+  participantEmails   Json      @default("[]")
+  crmDealId           String?
+  crmDealTitle        String?
+  lastMeetingAt       DateTime?
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+
+  organization     Organization             @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  meetings         Meeting[]
+  transcriptChunks MeetingTranscriptChunk[]
+  preCallBriefings PreCallBriefing[]
+
+  @@index([organizationId, domain])
+  @@index([organizationId, lastMeetingAt])
+  @@map("prospect_accounts")
+}
+
+model MeetingTranscriptChunk {
+  id                String                       @id @default(uuid()) @db.Uuid
+  organizationId    String                       @db.Uuid
+  prospectAccountId String?                      @db.Uuid
+  meetingId         String                       @db.Uuid
+  segmentStartId    String?
+  segmentEndId      String?
+  startSeconds      Int                          @default(0)
+  content           String
+  embedding         Unsupported("vector(1024)")?
+  createdAt         DateTime                     @default(now())
+
+  organization    Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  prospectAccount ProspectAccount? @relation(fields: [prospectAccountId], references: [id], onDelete: SetNull)
+  meeting         Meeting          @relation(fields: [meetingId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, prospectAccountId])
+  @@index([meetingId])
+  @@map("meeting_transcript_chunks")
+}
+
+model PreCallBriefing {
+  id                String    @id @default(uuid()) @db.Uuid
+  organizationId    String    @db.Uuid
+  prospectAccountId String    @db.Uuid
+  userId            String    @db.Uuid
+  calendarEventId   String?
+  scheduledFor      DateTime?
+  summary           Json
+  dispatchedAt      DateTime?
+  createdAt         DateTime  @default(now())
+
+  organization    Organization    @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  prospectAccount ProspectAccount @relation(fields: [prospectAccountId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, calendarEventId])
+  @@index([organizationId, prospectAccountId, createdAt])
+  @@map("pre_call_briefings")
 }

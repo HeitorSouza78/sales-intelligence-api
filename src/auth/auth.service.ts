@@ -5,6 +5,7 @@ import {
   ConflictException,
   Injectable,
   Logger,
+  Optional,
   UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -27,6 +28,7 @@ import {
   REFRESH_TOKEN_TTL_SECONDS,
 } from './auth.constants.js';
 import type { LoginDto, RegisterDto } from './dto/auth.dto.js';
+import { TrialDemoSeederService } from './trial-demo-seeder.service.js';
 
 // Parâmetros recomendados pela OWASP para Argon2id (m=19 MiB, t=2, p=1).
 // algorithm: 2 = Algorithm.Argon2id (const enum não é acessível com isolatedModules).
@@ -55,6 +57,7 @@ export class AuthService {
     private readonly prisma: PrismaService,
     private readonly jwtService: JwtService,
     config: ConfigService,
+    @Optional() private readonly trialDemoSeeder?: TrialDemoSeederService,
   ) {
     this.refreshSecret = config.getOrThrow<string>('JWT_REFRESH_SECRET');
     if (this.refreshSecret === config.get<string>('JWT_SECRET')) {
@@ -151,6 +154,22 @@ export class AuthService {
       });
 
       user = normalizePublicUser(created);
+
+      // Para novos cadastros orgânicos TRIAL (sem convite), pré-carrega a conta + call demo
+      if (!dto.inviteToken && this.trialDemoSeeder && user.organizationId) {
+        await this.trialDemoSeeder
+          .seedDemoForOrganization({
+            organizationId: user.organizationId,
+            userId: user.id,
+          })
+          .catch((err) => {
+            this.logger.warn(
+              `Falha não bloqueante ao criar demo do Trial para orgId=${user.organizationId}: ${
+                err instanceof Error ? err.message : String(err)
+              }`,
+            );
+          });
+      }
     } catch (error) {
       if (
         error instanceof Prisma.PrismaClientKnownRequestError &&

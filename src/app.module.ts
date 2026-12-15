@@ -6,6 +6,7 @@ import { AppController } from './app.controller.js';
 import { AppService } from './app.service.js';
 import { AuthModule } from './auth/auth.module.js';
 import { BillingModule } from './billing/billing.module.js';
+import { BriefingsModule } from './briefings/briefings.module.js';
 import { CaptureModule } from './capture/capture.module.js';
 import { CoachingModule } from './coaching/coaching.module.js';
 import { CrmModule } from './crm/crm.module.js';
@@ -32,6 +33,7 @@ import { RoleplayModule } from './roleplay/roleplay.module.js';
     RoleplayModule,
     CrmModule,
     ActionsModule,
+    BriefingsModule,
   ],
   controllers: [AppController],
   providers: [AppService],

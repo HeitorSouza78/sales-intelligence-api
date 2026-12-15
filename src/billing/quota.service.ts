@@ -118,6 +118,7 @@ export class QuotaService {
         this.prisma.meeting.findMany({
           where: {
             organizationId,
+            isDemo: false,
             status: { not: MeetingStatus.FAILED },
             ...(dateFilter ? { createdAt: dateFilter } : {}),
           },

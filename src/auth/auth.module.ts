@@ -7,6 +7,7 @@ import { AuthController } from './auth.controller.js';
 import { AuthService } from './auth.service.js';
 import { JwtStrategy } from './jwt.strategy.js';
 import { RolesGuard } from './roles.guard.js';
+import { TrialDemoSeederService } from './trial-demo-seeder.service.js';
 
 @Module({
   imports: [
@@ -22,7 +23,7 @@ import { RolesGuard } from './roles.guard.js';
     }),
   ],
   controllers: [AuthController],
-  providers: [AuthService, JwtStrategy, RolesGuard],
-  exports: [PassportModule, JwtModule, RolesGuard],
+  providers: [AuthService, JwtStrategy, RolesGuard, TrialDemoSeederService],
+  exports: [PassportModule, JwtModule, RolesGuard, TrialDemoSeederService],
 })
 export class AuthModule {}

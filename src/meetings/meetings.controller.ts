@@ -8,16 +8,23 @@ import {
   HttpStatus,
   Param,
   ParseUUIDPipe,
+  Patch,
   Post,
   Query,
   Req,
   UseGuards,
 } from '@nestjs/common';
 import { Throttle, ThrottlerGuard } from '@nestjs/throttler';
+import { UserRole } from '@prisma/client';
 import {
   type AuthenticatedRequest,
   JwtAuthGuard,
 } from '../auth/jwt-auth.guard.js';
+import { Roles } from '../auth/roles.decorator.js';
+import { RolesGuard } from '../auth/roles.guard.js';
+import { TrialDemoSeederService } from '../auth/trial-demo-seeder.service.js';
+import { AccountsService } from '../briefings/accounts.service.js';
+import { LinkMeetingAccountDto } from '../briefings/dto/briefings.dto.js';
 import { AwsWebhookDto } from './dto/aws-webhook.dto.js';
 import {
   type ConfirmAudioUploadResponse,
@@ -39,7 +46,28 @@ const UUID_REGEX =
 
 @Controller('meetings')
 export class MeetingsController {
-  constructor(private readonly meetingsService: MeetingsService) {}
+  constructor(
+    private readonly meetingsService: MeetingsService,
+    private readonly accountsService: AccountsService,
+    private readonly trialDemoSeeder: TrialDemoSeederService,
+  ) {}
+
+  @Get('sla-overview')
+  @UseGuards(JwtAuthGuard)
+  getSlaOverview(@Req() req: AuthenticatedRequest) {
+    return this.meetingsService.getSlaOverview(req.user);
+  }
+
+  @Post('seed-demo')
+  @HttpCode(HttpStatus.OK)
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.MANAGER)
+  seedDemo(@Req() req: AuthenticatedRequest) {
+    return this.trialDemoSeeder.seedDemoForOrganization({
+      organizationId: req.user.organizationId,
+      userId: req.user.id,
+    });
+  }
 
   @Get()
   @UseGuards(JwtAuthGuard)
@@ -86,6 +114,20 @@ export class MeetingsController {
     @Param('id', ParseUUIDPipe) id: string,
   ): Promise<MeetingDetailResponse> {
     return this.meetingsService.findOneById(id, req.user);
+  }
+
+  @Patch(':id/account')
+  @UseGuards(JwtAuthGuard)
+  linkAccount(
+    @Req() req: AuthenticatedRequest,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: LinkMeetingAccountDto,
+  ) {
+    return this.accountsService.linkMeetingToAccount(
+      req.user,
+      id,
+      dto.prospectAccountId ?? null,
+    );
   }
 
   @Delete(':id')
