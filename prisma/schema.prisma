@@ -179,6 +179,13 @@ enum CaseAnalysisStatus {
   FAILED
 }
 
+enum CreditLedgerType {
+  PACK_PURCHASE
+  USAGE_DEBIT
+  MANUAL_ADJUSTMENT
+  EXPIRATION
+}
+
 enum CrmProvider {
   PIPEDRIVE
   RD_STATION
@@ -228,6 +235,8 @@ model Organization {
   processingPausedReason           String?
   retentionDays                    Int                @default(90)
   recordingConsentPolicyAcceptedAt DateTime?
+  creditMinutesBalance             Int                @default(0)
+  creditMinutesExpiresAt           DateTime?
   createdAt                        DateTime           @default(now())
   updatedAt                        DateTime           @updatedAt
 
@@ -253,6 +262,7 @@ model Organization {
   caseDocumentChunks  CaseDocumentChunk[]
   caseAuditLogs       CaseAuditLog[]
   caseAnalyses        CaseAnalysis[]
+  creditLedgers       CreditLedger[]
 
   @@map("organizations")
 }
@@ -739,6 +749,7 @@ model LegalCase {
   clientPartyName      String?
   notes                String?
   isSecretJustice      Boolean              @default(false)
+  isDemo               Boolean              @default(false)
   mediaRetentionPolicy MediaRetentionPolicy @default(DAYS_90)
   createdAt            DateTime             @default(now())
   updatedAt            DateTime             @updatedAt
@@ -869,4 +880,24 @@ model CaseAnalysis {
   @@index([organizationId, caseId, createdAt])
   @@index([caseId, status])
   @@map("case_analyses")
+}
+
+model CreditLedger {
+  id             String           @id @default(uuid()) @db.Uuid
+  organizationId String           @db.Uuid
+  type           CreditLedgerType
+  packKey        String?
+  minutesDelta   Int
+  balanceAfter   Int
+  amountCentsBrl Int?
+  stripeSessionId String?         @unique
+  meetingId      String?
+  description    String
+  expiresAt      DateTime?
+  createdAt      DateTime         @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, createdAt])
+  @@map("credit_ledgers")
 }

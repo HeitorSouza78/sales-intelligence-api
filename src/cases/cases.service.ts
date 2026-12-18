@@ -516,10 +516,14 @@ export class CasesService {
   ) {
     await this.caseAccess.assertCanManageCase(actor, caseId);
 
-    const [hearings, documentsCount] = await Promise.all([
+    const [legalCaseMeta, hearings, documentsCount] = await Promise.all([
+      this.prisma.legalCase.findFirst({
+        where: { id: caseId, organizationId: actor.organizationId },
+        select: { isDemo: true },
+      }),
       this.prisma.meeting.findMany({
         where: { caseId, organizationId: actor.organizationId },
-        select: { id: true, userId: true },
+        select: { id: true, userId: true, isDemo: true },
       }),
       this.prisma.caseDocument.count({
         where: { caseId, organizationId: actor.organizationId },
@@ -540,13 +544,14 @@ export class CasesService {
       },
     });
 
-    // 1. Limpa todos os PDFs do processo no S3
-    let s3ObjectsDeleted = await this.deleteS3Prefix(
-      `cases/${actor.organizationId}/${caseId}/`,
-    );
+    // 1. Limpa todos os PDFs do processo no S3 (pula S3 para processos Demo sem arquivos reais)
+    let s3ObjectsDeleted = legalCaseMeta?.isDemo
+      ? 0
+      : await this.deleteS3Prefix(`cases/${actor.organizationId}/${caseId}/`);
 
-    // 2. Limpa todas as mídias de audiências vinculadas no S3
+    // 2. Limpa todas as mídias de audiências reais vinculadas no S3
     for (const h of hearings) {
+      if (h.isDemo) continue;
       s3ObjectsDeleted += await this.deleteS3Prefix(
         `meetings/${h.userId}/${h.id}/`,
       );

@@ -5,9 +5,11 @@ import { PrismaModule } from '../prisma/prisma.module.js';
 import { CaseAccessService } from './case-access.service.js';
 import { CaseAnalysisService } from './case-analysis.service.js';
 import { CaseDocumentsService } from './case-documents.service.js';
+import { CaseExportService } from './case-export.service.js';
 import { CasePdfParserService } from './case-pdf-parser.service.js';
 import { CasesController } from './cases.controller.js';
 import { CasesService } from './cases.service.js';
+import { LegalDemoSeederService } from './legal-demo-seeder.service.js';
 import { MediaRetentionWorker } from './media-retention.worker.js';
 
 @Module({
@@ -18,6 +20,8 @@ import { MediaRetentionWorker } from './media-retention.worker.js';
     CasePdfParserService,
     CaseDocumentsService,
     CaseAnalysisService,
+    CaseExportService,
+    LegalDemoSeederService,
     CasesService,
     MediaRetentionWorker,
   ],
@@ -26,6 +30,8 @@ import { MediaRetentionWorker } from './media-retention.worker.js';
     CasePdfParserService,
     CaseDocumentsService,
     CaseAnalysisService,
+    CaseExportService,
+    LegalDemoSeederService,
     CasesService,
     MediaRetentionWorker,
   ],

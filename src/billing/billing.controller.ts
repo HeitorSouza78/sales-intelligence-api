@@ -22,7 +22,10 @@ import {
   BillingService,
   type BillingStatusResponse,
 } from './billing.service.js';
-import { CreateCheckoutSessionDto } from './dto/billing.dto.js';
+import {
+  CreateCheckoutSessionDto,
+  CreateCreditPackCheckoutDto,
+} from './dto/billing.dto.js';
 
 @Controller('billing')
 export class BillingController {
@@ -31,6 +34,14 @@ export class BillingController {
   @Get('status')
   @UseGuards(JwtAuthGuard)
   getStatus(
+    @Req() req: AuthenticatedRequest,
+  ): Promise<BillingStatusResponse> {
+    return this.billingService.getStatus(req.user);
+  }
+
+  @Get('summary')
+  @UseGuards(JwtAuthGuard)
+  getSummary(
     @Req() req: AuthenticatedRequest,
   ): Promise<BillingStatusResponse> {
     return this.billingService.getStatus(req.user);
@@ -45,6 +56,20 @@ export class BillingController {
     @Body() dto: CreateCheckoutSessionDto,
   ): Promise<{ url: string }> {
     return this.billingService.createCheckoutSession(req.user, dto.plan);
+  }
+
+  @Post('checkout-pack')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.MANAGER)
+  @HttpCode(HttpStatus.OK)
+  createCreditPackCheckout(
+    @Req() req: AuthenticatedRequest,
+    @Body() dto: CreateCreditPackCheckoutDto,
+  ): Promise<{ url: string }> {
+    return this.billingService.createCreditPackCheckoutSession(
+      req.user,
+      dto.packKey,
+    );
   }
 
   @Post('portal')

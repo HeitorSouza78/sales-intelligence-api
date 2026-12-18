@@ -28,6 +28,7 @@ import {
   REFRESH_TOKEN_TTL_SECONDS,
 } from './auth.constants.js';
 import type { LoginDto, RegisterDto } from './dto/auth.dto.js';
+import { LegalDemoSeederService } from '../cases/legal-demo-seeder.service.js';
 import { TrialDemoSeederService } from './trial-demo-seeder.service.js';
 
 // Parâmetros recomendados pela OWASP para Argon2id (m=19 MiB, t=2, p=1).
@@ -58,6 +59,7 @@ export class AuthService {
     private readonly jwtService: JwtService,
     config: ConfigService,
     @Optional() private readonly trialDemoSeeder?: TrialDemoSeederService,
+    @Optional() private readonly legalDemoSeeder?: LegalDemoSeederService,
   ) {
     this.refreshSecret = config.getOrThrow<string>('JWT_REFRESH_SECRET');
     if (this.refreshSecret === config.get<string>('JWT_SECRET')) {
@@ -154,7 +156,21 @@ export class AuthService {
       });
 
       user = normalizePublicUser(created);
-      // Demo comercial "TechNova Logística" desativada no pivô jurídico (substituída por Processo Trabalhista Demo na Fase 4).
+      if (!dto.inviteToken && this.legalDemoSeeder) {
+        await this.legalDemoSeeder
+          .seedDemoCaseForOrganization({
+            organizationId: user.organizationId,
+            userId: user.id,
+            reviewerName: user.name,
+          })
+          .catch((seedErr: unknown) => {
+            this.logger.warn(
+              `[LegalDemoSeeder] Falha não bloqueante no cadastro orgId=${user.organizationId}: ${
+                seedErr instanceof Error ? seedErr.message : String(seedErr)
+              }`,
+            );
+          });
+      }
     } catch (error) {
       if (
         error instanceof Prisma.PrismaClientKnownRequestError &&

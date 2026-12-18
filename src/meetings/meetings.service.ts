@@ -1451,6 +1451,7 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
         organizationId,
         alreadyUpToDate,
         enqueuedWebhooks,
+        newlyBilledMinutes,
       } = await this.prisma.$transaction(async (tx) => {
           const existing = await tx.meeting.findUnique({
             where: { id: dto.meetingId },
@@ -1717,6 +1718,10 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
             organizationId: existing.organizationId,
             alreadyUpToDate: false,
             enqueuedWebhooks: enqueuedCount,
+            newlyBilledMinutes:
+              existing.billedMinutes === null && computedBilledMinutes !== null
+                ? computedBilledMinutes
+                : 0,
           };
         });
 
@@ -1725,6 +1730,27 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
           `[AWS Webhook Idempotente] meetingId=${dto.meetingId} já está COMPLETED com os mesmos dados — retornando 200 OK.`,
         );
         return { meetingId: dto.meetingId };
+      }
+
+      if (
+        this.quotaService &&
+        targetStatus === MeetingStatus.COMPLETED &&
+        newlyBilledMinutes &&
+        newlyBilledMinutes > 0
+      ) {
+        await this.quotaService
+          .debitCreditMinutesIfNeeded({
+            organizationId,
+            meetingId: dto.meetingId,
+            billedMinutes: newlyBilledMinutes,
+          })
+          .catch((err: unknown) => {
+            this.logger.warn(
+              `[CreditDebit] Falha não bloqueante ao debitar créditos pré-pagos meetingId=${dto.meetingId}: ${
+                err instanceof Error ? err.message : String(err)
+              }`,
+            );
+          });
       }
 
       this.logger.log(

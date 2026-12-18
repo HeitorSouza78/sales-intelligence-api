@@ -1,5 +1,86 @@
 export type CanonicalPlanCode = 'TRIAL' | 'SOLO' | 'STARTER' | 'GROWTH' | 'SCALE';
 export type PaidPlanCode = 'SOLO' | 'STARTER' | 'GROWTH' | 'SCALE';
+export type CreditPackKey = 'PACK_5H' | 'PACK_15H' | 'TOPUP_10H';
+
+export interface CreditPackDefinition {
+  key: CreditPackKey;
+  name: string;
+  subtitle: string;
+  minutes: number;
+  hours: number;
+  priceBrl: number;
+  amountCentsBrl: number;
+  maxUsersSuggested: number;
+  validityMonths: number;
+  subscribersOnly: boolean;
+  stripePriceEnvVar: string;
+  highlights: string[];
+}
+
+export const CREDIT_PACK_KEYS: CreditPackKey[] = [
+  'PACK_5H',
+  'PACK_15H',
+  'TOPUP_10H',
+];
+
+export const CREDIT_PACKS_CATALOG: Record<CreditPackKey, CreditPackDefinition> = {
+  PACK_5H: {
+    key: 'PACK_5H',
+    name: 'Avulso 5h',
+    subtitle: 'Ideal para audiências pontuais sem mensalidade',
+    minutes: 300,
+    hours: 5,
+    priceBrl: 59,
+    amountCentsBrl: 5900,
+    maxUsersSuggested: 1,
+    validityMonths: 12,
+    subscribersOnly: false,
+    stripePriceEnvVar: 'STRIPE_PRICE_PACK_5H',
+    highlights: [
+      '300 minutos (5h) · R$ 11,80/hora',
+      'Validade de 12 meses sem expiração mensal',
+      'Dossiê CNJ, PDFs por página, Análise Probatória e Exportação .docx',
+    ],
+  },
+  PACK_15H: {
+    key: 'PACK_15H',
+    name: 'Pacote 15h',
+    subtitle: 'Para pautas mensais irregulares ou bancas enxutas',
+    minutes: 900,
+    hours: 15,
+    priceBrl: 149,
+    amountCentsBrl: 14900,
+    maxUsersSuggested: 2,
+    validityMonths: 12,
+    subscribersOnly: false,
+    stripePriceEnvVar: 'STRIPE_PRICE_PACK_15H',
+    highlights: [
+      '900 minutos (15h) · R$ 9,93/hora',
+      'Validade de 12 meses · até 2 usuários recomendados',
+      'Segredo de Justiça (ACL) + Caderno de Prova Forense (.docx)',
+    ],
+  },
+  TOPUP_10H: {
+    key: 'TOPUP_10H',
+    name: 'Recarga Assinante +10h',
+    subtitle: 'Exclusivo para assinantes Escritório ou Banca em meses de pico',
+    minutes: 600,
+    hours: 10,
+    priceBrl: 79,
+    amountCentsBrl: 7900,
+    maxUsersSuggested: 15,
+    validityMonths: 12,
+    subscribersOnly: true,
+    stripePriceEnvVar: 'STRIPE_PRICE_TOPUP_10H',
+    highlights: [
+      '600 minutos (+10h) · R$ 7,90/hora',
+      'Consumido automaticamente apenas após a franquia mensal',
+      'Saldo acumulado com validade de 12 meses',
+    ],
+  },
+};
+
+export const OITIVA_SUBSCRIPTION_PLANS: PaidPlanCode[] = ['GROWTH', 'SCALE'];
 
 export interface PlanFeatures {
   bot: boolean;
@@ -40,8 +121,8 @@ export const PLAN_CATALOG: Record<CanonicalPlanCode, PlanDefinition> = {
     trialDays: TRIAL_DURATION_DAYS,
     maxUsers: 1,
     maxMeetingsTotal: 2,
-    maxMeetingMinutes: 45,
-    uploadMinutesPerCycle: 90,
+    maxMeetingMinutes: 60,
+    uploadMinutesPerCycle: 120, // 2h de audiência real
     botMinutesPerCycle: 0,
     roleplaySessionsPerCycle: 3,
     defaultMonthlyCostCapBrlCents: 1500, // R$ 15
@@ -56,9 +137,9 @@ export const PLAN_CATALOG: Record<CanonicalPlanCode, PlanDefinition> = {
       enterpriseModel: false,
     },
     highlights: [
-      'Até 2 reuniões analisadas (máx. 45 min cada)',
-      'Upload manual MP4 + Motor Comercial V2',
-      '3 simulações de Roleplay com IA',
+      '120 min (2h) de audiência real + Processo Demo TRT-15',
+      'Rotulação de depoentes, PDFs por página e Análise Probatória',
+      'Exportação em Word (.docx) com quadro de supervisão humana',
     ],
   },
   SOLO: {
@@ -115,18 +196,17 @@ export const PLAN_CATALOG: Record<CanonicalPlanCode, PlanDefinition> = {
   },
   GROWTH: {
     code: 'GROWTH',
-    name: 'Growth',
-    priceMonthlyBrl: 397,
+    name: 'Escritório',
+    priceMonthlyBrl: 247,
     popular: true,
-    maxUsers: 7,
-    uploadMinutesPerCycle: 3000, // 50h
-    botMinutesPerCycle: 1500, // 25h
+    maxUsers: 5,
+    uploadMinutesPerCycle: 3000, // 50h/mês
+    botMinutesPerCycle: 0,
     roleplaySessionsPerCycle: 150,
     defaultMonthlyCostCapBrlCents: 24000, // R$ 240
-    extraBotHourPriceBrl: 14,
     features: {
-      bot: true,
-      calendar: true,
+      bot: false,
+      calendar: false,
       team: true,
       customPlaybooks: true,
       coaching: true,
@@ -135,24 +215,23 @@ export const PLAN_CATALOG: Record<CanonicalPlanCode, PlanDefinition> = {
       enterpriseModel: false,
     },
     highlights: [
-      'Até 7 usuários · 50h/mês Upload + 25h/mês Bot',
-      'Dashboard de Coaching da Equipe + Outbound Webhooks',
-      '150 simulações/mês de Roleplay IA',
+      'Até 5 usuários · 50h/mês de audiências (R$ 4,94/hora)',
+      'Segredo de Justiça (ACL por processo) + Trilha de Auditoria',
+      'Exportação .docx ilimitada + Recarga +10h por R$ 79',
     ],
   },
   SCALE: {
     code: 'SCALE',
-    name: 'Scale',
-    priceMonthlyBrl: 997,
+    name: 'Banca',
+    priceMonthlyBrl: 597,
     maxUsers: 15,
-    uploadMinutesPerCycle: 7200, // 120h
-    botMinutesPerCycle: 2400, // 40h
+    uploadMinutesPerCycle: 9000, // 150h/mês
+    botMinutesPerCycle: 0,
     roleplaySessionsPerCycle: 400,
     defaultMonthlyCostCapBrlCents: 55000, // R$ 550
-    extraBotHourPriceBrl: 14,
     features: {
-      bot: true,
-      calendar: true,
+      bot: false,
+      calendar: false,
       team: true,
       customPlaybooks: true,
       coaching: true,
@@ -161,9 +240,9 @@ export const PLAN_CATALOG: Record<CanonicalPlanCode, PlanDefinition> = {
       enterpriseModel: true,
     },
     highlights: [
-      'Até 15 usuários · 120h/mês Upload + 40h/mês Bot',
-      'IA Enterprise (Claude Sonnet 4.5) no Bedrock',
-      'Hora extra de Bot: R$ 14/h · 400 Roleplays/mês',
+      'Até 15 usuários · 150h/mês de audiências (R$ 3,98/hora)',
+      'Prioridade e modelo avançado no cruzamento multi-vídeo × PDFs',
+      'Segredo de Justiça completo + retenção efêmera + .docx ilimitado',
     ],
   },
 };

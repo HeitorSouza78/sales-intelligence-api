@@ -11,27 +11,33 @@ import {
   Post,
   Query,
   Req,
+  Res,
   UseGuards,
 } from '@nestjs/common';
-import { CourtCode, LegalArea } from '@prisma/client';
-import type { Request } from 'express';
+import { CourtCode, LegalArea, UserRole } from '@prisma/client';
+import type { Request, Response } from 'express';
 import {
   type AuthenticatedUser,
   JwtAuthGuard,
 } from '../auth/jwt-auth.guard.js';
+import { Roles } from '../auth/roles.decorator.js';
+import { RolesGuard } from '../auth/roles.guard.js';
 import { CaseAnalysisService } from './case-analysis.service.js';
 import { CaseDocumentsService } from './case-documents.service.js';
+import { CaseExportService } from './case-export.service.js';
 import { CasesService } from './cases.service.js';
 import {
   ReviewCaseFindingDto,
   RunCaseAnalysisDto,
 } from './dto/case-analysis.dto.js';
+import { ExportCaseDocxDto } from './dto/case-export.dto.js';
 import {
   AddCaseMemberDto,
   CreateLegalCaseDto,
   RequestDocumentUploadDto,
   UpdateLegalCaseDto,
 } from './dto/cases.dto.js';
+import { LegalDemoSeederService } from './legal-demo-seeder.service.js';
 
 type AuthedReq = Request & { user: AuthenticatedUser };
 
@@ -42,11 +48,24 @@ export class CasesController {
     private readonly casesService: CasesService,
     private readonly documentsService: CaseDocumentsService,
     private readonly analysisService: CaseAnalysisService,
+    private readonly exportService: CaseExportService,
+    private readonly demoSeeder: LegalDemoSeederService,
   ) {}
 
   @Get('theses')
   listTheses(@Query('area') area?: LegalArea) {
     return this.analysisService.listTheses(area || undefined);
+  }
+
+  @Post('seed-demo')
+  @HttpCode(HttpStatus.OK)
+  @UseGuards(RolesGuard)
+  @Roles(UserRole.MANAGER)
+  seedDemoCase(@Req() req: AuthedReq) {
+    return this.demoSeeder.seedDemoCaseForOrganization({
+      organizationId: req.user.organizationId,
+      userId: req.user.id,
+    });
   }
 
   @Get()
@@ -216,5 +235,31 @@ export class CasesController {
       dto,
       req,
     );
+  }
+
+  @Post(':id/export-docx')
+  @HttpCode(HttpStatus.OK)
+  async exportCaseDocx(
+    @Req() req: AuthedReq,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: ExportCaseDocxDto,
+    @Res() res: Response,
+  ) {
+    const { buffer, fileName } = await this.exportService.exportCaseDocx(
+      req.user,
+      id,
+      dto,
+      req,
+    );
+    res.setHeader(
+      'Content-Type',
+      'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    );
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="${fileName}"`,
+    );
+    res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition');
+    res.send(buffer);
   }
 }

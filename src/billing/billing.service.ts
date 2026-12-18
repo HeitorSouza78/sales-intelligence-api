@@ -7,12 +7,23 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { Plan, Prisma, SubscriptionStatus, UserRole } from '@prisma/client';
+import {
+  CreditLedgerType,
+  Plan,
+  Prisma,
+  SubscriptionStatus,
+  UserRole,
+} from '@prisma/client';
 import Stripe from 'stripe';
 import type { AuthenticatedUser } from '../auth/jwt-auth.guard.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import {
   type CanonicalPlanCode,
+  CREDIT_PACK_KEYS,
+  type CreditPackDefinition,
+  type CreditPackKey,
+  CREDIT_PACKS_CATALOG,
+  OITIVA_SUBSCRIPTION_PLANS,
   PAID_PLANS_ORDER,
   type PaidPlanCode,
   PLAN_CATALOG,
@@ -33,7 +44,21 @@ export interface BillingObservability {
   recordingConsentPolicyAcceptedAt: string | null;
 }
 
+export interface CreditLedgerItemDto {
+  id: string;
+  type: CreditLedgerType;
+  packKey: string | null;
+  minutesDelta: number;
+  balanceAfter: number;
+  amountCentsBrl: number | null;
+  meetingId: string | null;
+  description: string;
+  expiresAt: string | null;
+  createdAt: string;
+}
+
 export interface BillingStatusResponse {
+  brandName: 'Oitiva';
   plan: CanonicalPlanCode;
   planName: string;
   subscriptionStatus: SubscriptionStatus;
@@ -44,6 +69,10 @@ export interface BillingStatusResponse {
   cancelAtPeriodEnd: boolean;
   hasStripeCustomer: boolean;
   stripeConfigured: boolean;
+  monthlyMinutesUsed: number;
+  monthlyMinutesLimit: number;
+  creditMinutesBalance: number;
+  creditMinutesExpiresAt: string | null;
   usage: {
     uploadMinutes: number;
     botMinutes: number;
@@ -61,6 +90,9 @@ export interface BillingStatusResponse {
   };
   features: PlanFeatures;
   catalog: PlanDefinition[];
+  subscriptionPlans: PlanDefinition[];
+  creditPacks: CreditPackDefinition[];
+  creditHistory: CreditLedgerItemDto[];
   observability?: BillingObservability | null;
 }
 
@@ -115,6 +147,8 @@ export class BillingService {
   private readonly webhookSecret: string;
   private readonly frontendUrl: string;
   private readonly priceIds: Record<PaidPlanCode, string>;
+  private readonly packPriceIds: Record<CreditPackKey, string>;
+  private readonly enablePix: boolean;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -137,9 +171,28 @@ export class BillingService {
     this.priceIds = {
       SOLO: (config.get<string>('STRIPE_PRICE_SOLO') ?? '').trim(),
       STARTER: (config.get<string>('STRIPE_PRICE_STARTER') ?? '').trim(),
-      GROWTH: (config.get<string>('STRIPE_PRICE_GROWTH') ?? '').trim(),
-      SCALE: (config.get<string>('STRIPE_PRICE_SCALE') ?? '').trim(),
+      GROWTH: (
+        config.get<string>('STRIPE_PRICE_ESCRITORIO') ||
+        config.get<string>('STRIPE_PRICE_GROWTH') ||
+        ''
+      ).trim(),
+      SCALE: (
+        config.get<string>('STRIPE_PRICE_BANCA') ||
+        config.get<string>('STRIPE_PRICE_SCALE') ||
+        ''
+      ).trim(),
     };
+
+    this.packPriceIds = {
+      PACK_5H: (config.get<string>('STRIPE_PRICE_PACK_5H') ?? '').trim(),
+      PACK_15H: (config.get<string>('STRIPE_PRICE_PACK_15H') ?? '').trim(),
+      TOPUP_10H: (config.get<string>('STRIPE_PRICE_TOPUP_10H') ?? '').trim(),
+    };
+
+    this.enablePix =
+      (config.get<string>('STRIPE_ENABLE_PIX') ?? 'false')
+        .trim()
+        .toLowerCase() === 'true';
 
     this.stripe = stripeClient ?? (secretKey ? new Stripe(secretKey) : null);
   }
@@ -180,7 +233,16 @@ export class BillingService {
       };
     }
 
+    const rawCreditHistory = this.prisma.creditLedger
+      ? await this.prisma.creditLedger.findMany({
+          where: { organizationId: actor.organizationId },
+          orderBy: { createdAt: 'desc' },
+          take: 20,
+        })
+      : [];
+
     return {
+      brandName: 'Oitiva',
       plan: snapshot.plan,
       planName: def.name,
       subscriptionStatus: snapshot.subscriptionStatus,
@@ -197,6 +259,12 @@ export class BillingService {
       cancelAtPeriodEnd: snapshot.cancelAtPeriodEnd,
       hasStripeCustomer: Boolean(snapshot.stripeCustomerId),
       stripeConfigured: Boolean(this.stripe),
+      monthlyMinutesUsed: snapshot.uploadMinutesUsed,
+      monthlyMinutesLimit: def.uploadMinutesPerCycle,
+      creditMinutesBalance: snapshot.creditMinutesBalance,
+      creditMinutesExpiresAt: snapshot.creditMinutesExpiresAt
+        ? snapshot.creditMinutesExpiresAt.toISOString()
+        : null,
       usage: {
         uploadMinutes: snapshot.uploadMinutesUsed,
         botMinutes: snapshot.botMinutesUsed,
@@ -213,7 +281,23 @@ export class BillingService {
         roleplaySessionsPerCycle: def.roleplaySessionsPerCycle,
       },
       features: def.features,
-      catalog: PAID_PLANS_ORDER.map((code) => PLAN_CATALOG[code]),
+      catalog: OITIVA_SUBSCRIPTION_PLANS.map((code) => PLAN_CATALOG[code]),
+      subscriptionPlans: OITIVA_SUBSCRIPTION_PLANS.map(
+        (code) => PLAN_CATALOG[code],
+      ),
+      creditPacks: CREDIT_PACK_KEYS.map((key) => CREDIT_PACKS_CATALOG[key]),
+      creditHistory: rawCreditHistory.map((row) => ({
+        id: row.id,
+        type: row.type,
+        packKey: row.packKey ?? null,
+        minutesDelta: row.minutesDelta,
+        balanceAfter: row.balanceAfter,
+        amountCentsBrl: row.amountCentsBrl ?? null,
+        meetingId: row.meetingId ?? null,
+        description: row.description,
+        expiresAt: row.expiresAt ? row.expiresAt.toISOString() : null,
+        createdAt: row.createdAt.toISOString(),
+      })),
       observability,
     };
   }
@@ -281,6 +365,93 @@ export class BillingService {
         },
       },
       success_url: `${this.frontendUrl}/billing?checkout=success`,
+      cancel_url: `${this.frontendUrl}/billing?checkout=canceled`,
+    });
+
+    if (!session.url) {
+      throw new ServiceUnavailableException(
+        'Stripe não retornou uma URL de checkout válida.',
+      );
+    }
+
+    return { url: session.url };
+  }
+
+  async createCreditPackCheckoutSession(
+    actor: AuthenticatedUser,
+    packKey: CreditPackKey,
+  ): Promise<{ url: string }> {
+    const pack = CREDIT_PACKS_CATALOG[packKey];
+    if (!pack) {
+      throw new BadRequestException('Pacote de horas inválido.');
+    }
+
+    const org = await this.prisma.organization.findUnique({
+      where: { id: actor.organizationId },
+      select: {
+        id: true,
+        name: true,
+        subscriptionStatus: true,
+        stripeCustomerId: true,
+        users: {
+          where: { id: actor.id },
+          select: { email: true },
+          take: 1,
+        },
+      },
+    });
+    if (!org) {
+      throw new NotFoundException('Organização não encontrada.');
+    }
+
+    if (
+      pack.subscribersOnly &&
+      org.subscriptionStatus !== SubscriptionStatus.ACTIVE
+    ) {
+      throw new BadRequestException(
+        'A Recarga Assinante (+10h) é exclusiva para organizações com assinatura mensal ativa (Escritório ou Banca).',
+      );
+    }
+
+    const priceId = this.packPriceIds[packKey];
+    if (!this.stripe || !priceId) {
+      throw new ServiceUnavailableException(
+        `O checkout Stripe para ${pack.name} ainda não está configurado neste ambiente. Configure STRIPE_SECRET_KEY e ${pack.stripePriceEnvVar}.`,
+      );
+    }
+
+    let customerId = org.stripeCustomerId;
+    if (!customerId) {
+      const actorEmail = org.users?.[0]?.email;
+      const customer = await this.stripe.customers.create({
+        ...(actorEmail ? { email: actorEmail } : {}),
+        name: org.name,
+        metadata: { organizationId: org.id },
+      });
+      customerId = customer.id;
+      await this.prisma.organization.update({
+        where: { id: org.id },
+        data: { stripeCustomerId: customerId },
+      });
+    }
+
+    const extraPixParams = this.enablePix
+      ? ({ payment_method_types: ['card', 'pix'] } as Record<string, unknown>)
+      : {};
+
+    const session = await this.stripe.checkout.sessions.create({
+      mode: 'payment',
+      customer: customerId,
+      client_reference_id: org.id,
+      ...extraPixParams,
+      line_items: [{ price: priceId, quantity: 1 }],
+      metadata: {
+        organizationId: org.id,
+        packKey: pack.key,
+        minutesToCredit: String(pack.minutes),
+        checkoutKind: 'CREDIT_PACK',
+      },
+      success_url: `${this.frontendUrl}/billing?checkout=pack_success&pack=${pack.key}`,
       cancel_url: `${this.frontendUrl}/billing?checkout=canceled`,
     });
 
@@ -426,6 +597,90 @@ export class BillingService {
       this.logger.warn(
         `[Stripe checkout.session.completed] sem organizationId (session=${session.id})`,
       );
+      return;
+    }
+
+    // Pacote Avulso / Recarga Pré-Paga (mode: 'payment') com idempotência estrita em CreditLedger.stripeSessionId
+    if (session.metadata?.checkoutKind === 'CREDIT_PACK') {
+      if (session.payment_status !== 'paid') {
+        this.logger.log(
+          `[Stripe CREDIT_PACK] pagamento ainda não confirmado (status=${session.payment_status}, session=${session.id})`,
+        );
+        return;
+      }
+
+      const rawPackKey = (session.metadata?.packKey ?? '').trim() as CreditPackKey;
+      const pack = CREDIT_PACKS_CATALOG[rawPackKey];
+      const minutesToCredit =
+        Number(session.metadata?.minutesToCredit) || pack?.minutes || 0;
+      if (minutesToCredit <= 0) {
+        this.logger.warn(
+          `[Stripe CREDIT_PACK] minutesToCredit inválido (session=${session.id})`,
+        );
+        return;
+      }
+
+      const validityMonths = pack?.validityMonths ?? 12;
+      const candidateExpiry = new Date();
+      candidateExpiry.setUTCMonth(
+        candidateExpiry.getUTCMonth() + validityMonths,
+      );
+
+      await this.prisma.$transaction(async (tx) => {
+        const alreadyCredited = await tx.creditLedger.findUnique({
+          where: { stripeSessionId: session.id },
+          select: { id: true },
+        });
+        if (alreadyCredited) {
+          this.logger.log(
+            `[Stripe CREDIT_PACK Duplicado] session=${session.id} já creditada.`,
+          );
+          return;
+        }
+
+        const org = await tx.organization.findUnique({
+          where: { id: orgId },
+          select: {
+            creditMinutesBalance: true,
+            creditMinutesExpiresAt: true,
+          },
+        });
+        if (!org) return;
+
+        const nextBalance =
+          Math.max(0, org.creditMinutesBalance ?? 0) + minutesToCredit;
+        const nextExpiry =
+          org.creditMinutesExpiresAt &&
+          org.creditMinutesExpiresAt.getTime() > candidateExpiry.getTime()
+            ? org.creditMinutesExpiresAt
+            : candidateExpiry;
+
+        await tx.organization.update({
+          where: { id: orgId },
+          data: {
+            ...(customerId ? { stripeCustomerId: customerId } : {}),
+            creditMinutesBalance: nextBalance,
+            creditMinutesExpiresAt: nextExpiry,
+          },
+        });
+
+        await tx.creditLedger.create({
+          data: {
+            organizationId: orgId,
+            type: CreditLedgerType.PACK_PURCHASE,
+            packKey: pack?.key ?? (rawPackKey || null),
+            minutesDelta: minutesToCredit,
+            balanceAfter: nextBalance,
+            amountCentsBrl:
+              typeof session.amount_total === 'number'
+                ? session.amount_total
+                : (pack?.amountCentsBrl ?? null),
+            stripeSessionId: session.id,
+            description: `Compra ${pack?.name ?? rawPackKey} (+${Math.round(minutesToCredit / 60)}h · validade ${validityMonths} meses)`,
+            expiresAt: nextExpiry,
+          },
+        });
+      });
       return;
     }
 

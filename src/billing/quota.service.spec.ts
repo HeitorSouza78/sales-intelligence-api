@@ -148,7 +148,7 @@ describe('QuotaService (Motor de Quotas Duplas)', () => {
       status: 402,
       response: expect.objectContaining({
         code: 'QUOTA_EXCEEDED',
-        requiredPlan: 'STARTER',
+        requiredPlan: 'GROWTH',
       }),
     });
   });
@@ -186,11 +186,11 @@ describe('QuotaService (Motor de Quotas Duplas)', () => {
     });
   });
 
-  it('rebalanceamento SCALE (R$ 997 / 40h Bot / R$ 14 hora extra) e Kill-Switch (ORG_PAUSED / COST_CAP_EXCEEDED)', async () => {
-    expect(PLAN_CATALOG.SCALE.priceMonthlyBrl).toBe(997);
-    expect(PLAN_CATALOG.SCALE.botMinutesPerCycle).toBe(2400);
-    expect(PLAN_CATALOG.SCALE.uploadMinutesPerCycle).toBe(7200);
-    expect(PLAN_CATALOG.SCALE.extraBotHourPriceBrl).toBe(14);
+  it('catálogo Oitiva Banca (SCALE: R$ 597 / 150h / sem Bot) e Kill-Switch (ORG_PAUSED / COST_CAP_EXCEEDED)', async () => {
+    expect(PLAN_CATALOG.SCALE.priceMonthlyBrl).toBe(597);
+    expect(PLAN_CATALOG.SCALE.botMinutesPerCycle).toBe(0);
+    expect(PLAN_CATALOG.SCALE.uploadMinutesPerCycle).toBe(9000);
+    expect(PLAN_CATALOG.SCALE.maxUsers).toBe(15);
     expect(PLAN_CATALOG.SCALE.defaultMonthlyCostCapBrlCents).toBe(55000);
 
     // Organização pausada -> 402 ORG_PAUSED

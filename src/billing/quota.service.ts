@@ -1,5 +1,6 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import {
+  CreditLedgerType,
   MeetingSource,
   MeetingStatus,
   SubscriptionStatus,
@@ -32,6 +33,8 @@ export interface OrganizationUsageSnapshot {
   processingPausedReason: string | null;
   retentionDays: number;
   recordingConsentPolicyAcceptedAt: Date | null;
+  creditMinutesBalance: number;
+  creditMinutesExpiresAt: Date | null;
   uploadMinutesUsed: number;
   botMinutesUsed: number;
   meetingsCountUsed: number;
@@ -78,6 +81,8 @@ export class QuotaService {
         processingPausedReason: true,
         retentionDays: true,
         recordingConsentPolicyAcceptedAt: true,
+        creditMinutesBalance: true,
+        creditMinutesExpiresAt: true,
       },
     });
 
@@ -197,6 +202,8 @@ export class QuotaService {
       retentionDays: org.retentionDays ?? 90,
       recordingConsentPolicyAcceptedAt:
         org.recordingConsentPolicyAcceptedAt ?? null,
+      creditMinutesBalance: Math.max(0, org.creditMinutesBalance ?? 0),
+      creditMinutesExpiresAt: org.creditMinutesExpiresAt ?? null,
       uploadMinutesUsed,
       botMinutesUsed,
       meetingsCountUsed: meetings.length,
@@ -205,7 +212,16 @@ export class QuotaService {
     };
   }
 
-  private assertActiveSubscription(snapshot: OrganizationUsageSnapshot): void {
+  hasValidCreditBalance(snapshot: OrganizationUsageSnapshot): boolean {
+    if (snapshot.creditMinutesBalance <= 0) return false;
+    if (!snapshot.creditMinutesExpiresAt) return true;
+    return snapshot.creditMinutesExpiresAt.getTime() > Date.now();
+  }
+
+  private assertActiveSubscription(
+    snapshot: OrganizationUsageSnapshot,
+    allowPrepaidCredits = false,
+  ): void {
     const now = Date.now();
     if (snapshot.processingPaused) {
       throw new PlanLimitException({
@@ -230,6 +246,11 @@ export class QuotaService {
       });
     }
 
+    // Se a organização possui saldo de créditos pré-pagos válidos, pode continuar enviando audiências mesmo após o Trial ou sem assinatura mensal
+    if (allowPrepaidCredits && this.hasValidCreditBalance(snapshot)) {
+      return;
+    }
+
     if (
       snapshot.subscriptionStatus === SubscriptionStatus.CANCELED ||
       snapshot.subscriptionStatus === SubscriptionStatus.EXPIRED
@@ -237,9 +258,9 @@ export class QuotaService {
       throw new PlanLimitException({
         code: 'TRIAL_EXPIRED',
         message:
-          'Sua assinatura está encerrada ou expirada. Escolha um plano para continuar analisando reuniões.',
+          'Seu saldo de horas acabou. Compre um Pacote Avulso de 5h/15h ou assine o plano Escritório para continuar.',
         currentPlan: snapshot.plan,
-        requiredPlan: 'SOLO',
+        requiredPlan: 'GROWTH',
       });
     }
 
@@ -251,9 +272,9 @@ export class QuotaService {
       throw new PlanLimitException({
         code: 'TRIAL_EXPIRED',
         message:
-          'Seu período de teste gratuito de 7 dias expirou. Faça upgrade para continuar usando a plataforma.',
+          'Seu período de teste gratuito de 7 dias expirou. Compre um Pacote Avulso de 5h/15h ou assine o plano Escritório para continuar.',
         currentPlan: snapshot.plan,
-        requiredPlan: 'SOLO',
+        requiredPlan: 'GROWTH',
       });
     }
   }
@@ -261,9 +282,7 @@ export class QuotaService {
   private nextPlanForUpgrade(current: CanonicalPlanCode): PaidPlanCode {
     switch (current) {
       case 'TRIAL':
-        return 'SOLO';
       case 'SOLO':
-        return 'STARTER';
       case 'STARTER':
         return 'GROWTH';
       default:
@@ -273,29 +292,98 @@ export class QuotaService {
 
   async assertCanUploadMeeting(organizationId: string): Promise<void> {
     const snapshot = await this.getOrganizationUsage(organizationId);
-    this.assertActiveSubscription(snapshot);
+    this.assertActiveSubscription(snapshot, true);
 
+    const hasCredits = this.hasValidCreditBalance(snapshot);
     const { planDefinition } = snapshot;
-    if (
-      typeof planDefinition.maxMeetingsTotal === 'number' &&
-      snapshot.meetingsCountUsed >= planDefinition.maxMeetingsTotal
-    ) {
-      throw new PlanLimitException({
-        code: 'QUOTA_EXCEEDED',
-        message: `Você atingiu o limite de ${planDefinition.maxMeetingsTotal} reuniões do ${planDefinition.name}. Faça upgrade para continuar enviando gravações.`,
-        currentPlan: snapshot.plan,
-        requiredPlan: 'SOLO',
-      });
-    }
 
-    if (snapshot.uploadMinutesUsed >= planDefinition.uploadMinutesPerCycle) {
+    const trialMeetingsReached =
+      typeof planDefinition.maxMeetingsTotal === 'number' &&
+      snapshot.meetingsCountUsed >= planDefinition.maxMeetingsTotal;
+    const monthlyQuotaReached =
+      snapshot.uploadMinutesUsed >= planDefinition.uploadMinutesPerCycle;
+
+    if (trialMeetingsReached || monthlyQuotaReached) {
+      if (hasCredits) {
+        return;
+      }
       throw new PlanLimitException({
         code: 'QUOTA_EXCEEDED',
-        message: `Você atingiu a franquia de ${Math.round(planDefinition.uploadMinutesPerCycle / 60)}h de Upload/Link MP4 do plano ${planDefinition.name} neste ciclo.`,
+        message:
+          'Seu saldo de horas acabou. Compre um Pacote Avulso de 5h/15h ou assine o plano Escritório para continuar.',
         currentPlan: snapshot.plan,
         requiredPlan: this.nextPlanForUpgrade(snapshot.plan),
       });
     }
+  }
+
+  /**
+   * Debita minutos excedentes à franquia mensal diretamente de creditMinutesBalance
+   * e registra CreditLedger(USAGE_DEBIT) de forma atômica.
+   */
+  async debitCreditMinutesIfNeeded(params: {
+    organizationId: string;
+    meetingId: string;
+    billedMinutes: number;
+  }): Promise<{ debitedMinutes: number; balanceAfter: number | null }> {
+    const minutes = Math.max(0, Math.round(params.billedMinutes));
+    if (minutes <= 0) {
+      return { debitedMinutes: 0, balanceAfter: null };
+    }
+
+    const snapshot = await this.getOrganizationUsage(params.organizationId);
+    const overflow = Math.max(
+      0,
+      snapshot.uploadMinutesUsed - snapshot.planDefinition.uploadMinutesPerCycle,
+    );
+    const trialExpired =
+      snapshot.plan === 'TRIAL' &&
+      Boolean(
+        snapshot.trialEndsAt && snapshot.trialEndsAt.getTime() <= Date.now(),
+      );
+    const noActiveMonthlyPlan =
+      snapshot.subscriptionStatus === SubscriptionStatus.CANCELED ||
+      snapshot.subscriptionStatus === SubscriptionStatus.EXPIRED ||
+      trialExpired;
+
+    const toDebit = noActiveMonthlyPlan
+      ? minutes
+      : Math.min(minutes, overflow);
+
+    if (toDebit <= 0 || !this.hasValidCreditBalance(snapshot)) {
+      return {
+        debitedMinutes: 0,
+        balanceAfter: snapshot.creditMinutesBalance,
+      };
+    }
+
+    return this.prisma.$transaction(async (tx) => {
+      const org = await tx.organization.findUnique({
+        where: { id: params.organizationId },
+        select: { creditMinutesBalance: true },
+      });
+      const currentBalance = Math.max(0, org?.creditMinutesBalance ?? 0);
+      const actualDebit = Math.min(currentBalance, toDebit);
+      if (actualDebit <= 0) {
+        return { debitedMinutes: 0, balanceAfter: currentBalance };
+      }
+      const nextBalance = currentBalance - actualDebit;
+      await tx.organization.update({
+        where: { id: params.organizationId },
+        data: { creditMinutesBalance: nextBalance },
+      });
+      await tx.creditLedger.create({
+        data: {
+          organizationId: params.organizationId,
+          type: CreditLedgerType.USAGE_DEBIT,
+          minutesDelta: -actualDebit,
+          balanceAfter: nextBalance,
+          meetingId: params.meetingId,
+          description: `Consumo excedente de audiência (${actualDebit} min)`,
+        },
+      });
+      return { debitedMinutes: actualDebit, balanceAfter: nextBalance };
+    });
   }
 
   async assertCanUseBot(organizationId: string): Promise<void> {
