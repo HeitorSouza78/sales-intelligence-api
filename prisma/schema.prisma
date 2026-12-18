@@ -94,6 +94,76 @@ enum UsageEventType {
   FOLLOWUP_EMAIL
   ROLEPLAY_TURN
   ROLEPLAY_FINISH
+  CASE_DOCUMENT_EXTRACTION
+}
+
+enum LegalArea {
+  TRABALHISTA
+  CIVEL
+  OUTRO
+}
+
+enum CourtCode {
+  TRT_2
+  TRT_15
+  TJSP
+  OUTRO_TRT
+  OUTRO_TJ
+  OUTRO
+}
+
+enum CasePartySide {
+  AUTOR
+  REU
+}
+
+enum MediaRetentionPolicy {
+  IMMEDIATE_AFTER_TRANSCRIPT
+  HOURS_24
+  DAYS_7
+  DAYS_30
+  DAYS_90
+}
+
+enum CaseMemberRole {
+  OWNER
+  COLLABORATOR
+  VIEWER
+}
+
+enum CaseDocumentType {
+  PETICAO_INICIAL
+  CONTESTACAO
+  DECISAO_SANEAMENTO
+  REPLICA
+  ATA_AUDIENCIA
+  OUTRO
+}
+
+enum CaseDocumentStatus {
+  PENDING_UPLOAD
+  EXTRACTING
+  READY
+  NEEDS_OCR
+  FAILED
+}
+
+enum CaseAuditAction {
+  CREATE_CASE
+  UPDATE_CASE
+  DELETE_CASE
+  VIEW_CASE
+  CHANGE_SECURITY
+  ADD_MEMBER
+  REMOVE_MEMBER
+  UPLOAD_DOCUMENT
+  DOWNLOAD_DOCUMENT
+  DELETE_DOCUMENT
+  UPLOAD_HEARING
+  PLAY_MEDIA
+  PURGE_MEDIA
+  DELETE_HEARING
+  EXPORT_DOCX
 }
 
 enum CrmProvider {
@@ -164,6 +234,11 @@ model Organization {
   prospectAccounts    ProspectAccount[]
   transcriptChunks    MeetingTranscriptChunk[]
   preCallBriefings    PreCallBriefing[]
+  legalCases          LegalCase[]
+  caseMembers         CaseMember[]
+  caseDocuments       CaseDocument[]
+  caseDocumentChunks  CaseDocumentChunk[]
+  caseAuditLogs       CaseAuditLog[]
 
   @@map("organizations")
 }
@@ -225,6 +300,8 @@ model User {
   sentInvites        OrganizationInvite[] @relation("SentOrganizationInvites")
   calendarConnection CalendarConnection?
   roleplaySessions   RoleplaySession[]
+  caseMemberships    CaseMember[]
+  caseAuditLogs      CaseAuditLog[]
 
   @@index([organizationId])
   @@map("users")
@@ -264,6 +341,10 @@ model Meeting {
   prospectAccountId           String?       @db.Uuid
   isDemo                      Boolean       @default(false)
   analyzedAt                  DateTime?
+  caseId                      String?       @db.Uuid
+  hearingLabel                String?
+  mediaPurgedAt               DateTime?
+  mediaPurgedReason           String?
   createdAt                   DateTime      @default(now())
   updatedAt                   DateTime      @updatedAt
 
@@ -271,6 +352,7 @@ model Meeting {
   playbook          Playbook?                @relation(fields: [playbookId], references: [id], onDelete: SetNull)
   user              User                     @relation(fields: [userId], references: [id], onDelete: Cascade)
   prospectAccount   ProspectAccount?         @relation(fields: [prospectAccountId], references: [id], onDelete: SetNull)
+  legalCase         LegalCase?               @relation(fields: [caseId], references: [id], onDelete: SetNull)
   complianceScore   ComplianceScore?
   actionItems       ActionItem[]
   webhookDeliveries WebhookDelivery[]
@@ -281,6 +363,7 @@ model Meeting {
   transcriptChunks  MeetingTranscriptChunk[]
 
   @@index([organizationId, createdAt])
+  @@index([organizationId, caseId])
   @@index([prospectAccountId])
   @@index([playbookId])
   @@index([userId])
@@ -620,4 +703,123 @@ model PreCallBriefing {
   @@unique([organizationId, calendarEventId])
   @@index([organizationId, prospectAccountId, createdAt])
   @@map("pre_call_briefings")
+}
+
+// ─── Domínio Jurídico (Auditoria & Produção de Prova Oral) ───────────────
+
+model LegalCase {
+  id                   String               @id @default(uuid()) @db.Uuid
+  organizationId       String               @db.Uuid
+  createdByUserId      String               @db.Uuid
+  cnjNumber            String?
+  title                String
+  area                 LegalArea            @default(TRABALHISTA)
+  court                CourtCode            @default(TRT_15)
+  representingSide     CasePartySide        @default(AUTOR)
+  opposingPartyName    String?
+  clientPartyName      String?
+  notes                String?
+  isSecretJustice      Boolean              @default(false)
+  mediaRetentionPolicy MediaRetentionPolicy @default(DAYS_90)
+  createdAt            DateTime             @default(now())
+  updatedAt            DateTime             @updatedAt
+
+  organization   Organization        @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  members        CaseMember[]
+  documents      CaseDocument[]
+  documentChunks CaseDocumentChunk[]
+  meetings       Meeting[]
+  auditLogs      CaseAuditLog[]
+
+  @@index([organizationId, createdAt])
+  @@index([organizationId, area, court])
+  @@index([organizationId, cnjNumber])
+  @@map("legal_cases")
+}
+
+model CaseMember {
+  id             String         @id @default(uuid()) @db.Uuid
+  organizationId String         @db.Uuid
+  caseId         String         @db.Uuid
+  userId         String         @db.Uuid
+  role           CaseMemberRole @default(COLLABORATOR)
+  createdAt      DateTime       @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  legalCase    LegalCase    @relation(fields: [caseId], references: [id], onDelete: Cascade)
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([caseId, userId])
+  @@index([organizationId, userId])
+  @@map("case_members")
+}
+
+model CaseDocument {
+  id               String             @id @default(uuid()) @db.Uuid
+  organizationId   String             @db.Uuid
+  caseId           String             @db.Uuid
+  uploadedByUserId String             @db.Uuid
+  docType          CaseDocumentType
+  title            String
+  fileName         String
+  s3Key            String
+  fileSizeBytes    Int?
+  mimeType         String             @default("application/pdf")
+  status           CaseDocumentStatus @default(PENDING_UPLOAD)
+  pageCount        Int?
+  extractedText    String?
+  structuredClaims Json?
+  errorMessage     String?
+  createdAt        DateTime           @default(now())
+  updatedAt        DateTime           @updatedAt
+
+  organization Organization        @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  legalCase    LegalCase           @relation(fields: [caseId], references: [id], onDelete: Cascade)
+  chunks       CaseDocumentChunk[]
+
+  @@index([organizationId, caseId])
+  @@index([caseId, docType])
+  @@map("case_documents")
+}
+
+model CaseDocumentChunk {
+  id             String                       @id @default(uuid()) @db.Uuid
+  organizationId String                       @db.Uuid
+  caseId         String                       @db.Uuid
+  documentId     String                       @db.Uuid
+  pageNumber     Int
+  chunkIndex     Int
+  content        String
+  embedding      Unsupported("vector(1024)")?
+  createdAt      DateTime                     @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  legalCase    LegalCase    @relation(fields: [caseId], references: [id], onDelete: Cascade)
+  document     CaseDocument @relation(fields: [documentId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, caseId])
+  @@index([documentId])
+  @@map("case_document_chunks")
+}
+
+model CaseAuditLog {
+  id             String          @id @default(uuid()) @db.Uuid
+  organizationId String          @db.Uuid
+  caseId         String          @db.Uuid
+  userId         String?         @db.Uuid
+  action         CaseAuditAction
+  resourceType   String
+  resourceId     String?
+  ipAddress      String?
+  userAgent      String?
+  metadata       Json?
+  createdAt      DateTime        @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  legalCase    LegalCase    @relation(fields: [caseId], references: [id], onDelete: Cascade)
+  user         User?        @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([caseId, createdAt])
+  @@index([organizationId, createdAt])
+  @@map("case_audit_logs")
 }

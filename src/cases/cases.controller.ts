@@ -1,0 +1,166 @@
+import {
+  Body,
+  Controller,
+  Delete,
+  Get,
+  HttpCode,
+  HttpStatus,
+  Param,
+  ParseUUIDPipe,
+  Patch,
+  Post,
+  Query,
+  Req,
+  UseGuards,
+} from '@nestjs/common';
+import { CourtCode, LegalArea } from '@prisma/client';
+import type { Request } from 'express';
+import {
+  type AuthenticatedUser,
+  JwtAuthGuard,
+} from '../auth/jwt-auth.guard.js';
+import { CaseDocumentsService } from './case-documents.service.js';
+import { CasesService } from './cases.service.js';
+import {
+  AddCaseMemberDto,
+  CreateLegalCaseDto,
+  RequestDocumentUploadDto,
+  UpdateLegalCaseDto,
+} from './dto/cases.dto.js';
+
+type AuthedReq = Request & { user: AuthenticatedUser };
+
+@Controller('cases')
+@UseGuards(JwtAuthGuard)
+export class CasesController {
+  constructor(
+    private readonly casesService: CasesService,
+    private readonly documentsService: CaseDocumentsService,
+  ) {}
+
+  @Get()
+  listCases(
+    @Req() req: AuthedReq,
+    @Query('area') area?: LegalArea,
+    @Query('court') court?: CourtCode,
+    @Query('isSecretJustice') isSecretRaw?: string,
+    @Query('q') q?: string,
+  ) {
+    const isSecretJustice =
+      isSecretRaw === 'true'
+        ? true
+        : isSecretRaw === 'false'
+          ? false
+          : undefined;
+    return this.casesService.listCases(req.user, {
+      area: area || undefined,
+      court: court || undefined,
+      isSecretJustice,
+      q,
+    });
+  }
+
+  @Post()
+  createCase(@Req() req: AuthedReq, @Body() dto: CreateLegalCaseDto) {
+    return this.casesService.createCase(req.user, dto, req);
+  }
+
+  @Get(':id')
+  getCaseById(
+    @Req() req: AuthedReq,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
+    return this.casesService.getCaseById(req.user, id, req);
+  }
+
+  @Patch(':id')
+  updateCase(
+    @Req() req: AuthedReq,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: UpdateLegalCaseDto,
+  ) {
+    return this.casesService.updateCase(req.user, id, dto, req);
+  }
+
+  @Delete(':id')
+  @HttpCode(HttpStatus.OK)
+  deleteCase(
+    @Req() req: AuthedReq,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
+    return this.casesService.deleteCase(req.user, id, req);
+  }
+
+  @Post(':id/members')
+  addMember(
+    @Req() req: AuthedReq,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: AddCaseMemberDto,
+  ) {
+    return this.casesService.addMember(req.user, id, dto, req);
+  }
+
+  @Delete(':id/members/:memberUserId')
+  @HttpCode(HttpStatus.OK)
+  removeMember(
+    @Req() req: AuthedReq,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Param('memberUserId', ParseUUIDPipe) memberUserId: string,
+  ) {
+    return this.casesService.removeMember(req.user, id, memberUserId, req);
+  }
+
+  @Get(':id/audit-logs')
+  listAuditLogs(
+    @Req() req: AuthedReq,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Query('limit') limitRaw?: string,
+  ) {
+    const limit = limitRaw ? Number.parseInt(limitRaw, 10) : 50;
+    return this.casesService.listAuditLogs(
+      req.user,
+      id,
+      Number.isFinite(limit) ? limit : 50,
+    );
+  }
+
+  // ─── Peças Processuais (PDFs) ───────────────────────────────────────────
+
+  @Post(':id/documents/upload-url')
+  requestDocumentUploadUrl(
+    @Req() req: AuthedReq,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: RequestDocumentUploadDto,
+  ) {
+    return this.documentsService.requestUploadUrl(req.user, id, dto);
+  }
+
+  @Post(':id/documents/:docId/confirm')
+  @HttpCode(HttpStatus.OK)
+  confirmDocumentUpload(
+    @Req() req: AuthedReq,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Param('docId', ParseUUIDPipe) docId: string,
+  ) {
+    return this.documentsService.confirmUpload(req.user, id, docId, req);
+  }
+
+  @Get(':id/documents/:docId/download-url')
+  getDocumentDownloadUrl(
+    @Req() req: AuthedReq,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Param('docId', ParseUUIDPipe) docId: string,
+  ) {
+    return this.documentsService.getDownloadUrl(req.user, id, docId, req);
+  }
+
+  @Delete(':id/documents/:docId')
+  @HttpCode(HttpStatus.OK)
+  deleteDocument(
+    @Req() req: AuthedReq,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Param('docId', ParseUUIDPipe) docId: string,
+  ) {
+    return this.documentsService.deleteDocument(req.user, id, docId, req);
+  }
+}

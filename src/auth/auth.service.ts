@@ -154,22 +154,7 @@ export class AuthService {
       });
 
       user = normalizePublicUser(created);
-
-      // Para novos cadastros orgânicos TRIAL (sem convite), pré-carrega a conta + call demo
-      if (!dto.inviteToken && this.trialDemoSeeder && user.organizationId) {
-        await this.trialDemoSeeder
-          .seedDemoForOrganization({
-            organizationId: user.organizationId,
-            userId: user.id,
-          })
-          .catch((err) => {
-            this.logger.warn(
-              `Falha não bloqueante ao criar demo do Trial para orgId=${user.organizationId}: ${
-                err instanceof Error ? err.message : String(err)
-              }`,
-            );
-          });
-      }
+      // Demo comercial "TechNova Logística" desativada no pivô jurídico (substituída por Processo Trabalhista Demo na Fase 4).
     } catch (error) {
       if (
         error instanceof Prisma.PrismaClientKnownRequestError &&

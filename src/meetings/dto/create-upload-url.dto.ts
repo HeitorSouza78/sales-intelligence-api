@@ -65,6 +65,15 @@ export class CreateUploadUrlDto {
   @IsOptional()
   @IsBoolean()
   recordingConsentConfirmed?: boolean;
+
+  @IsOptional()
+  @IsUUID('4')
+  caseId?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(160)
+  hearingLabel?: string;
 }
 
 export interface UploadUrlResponse {

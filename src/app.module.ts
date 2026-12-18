@@ -8,6 +8,7 @@ import { AuthModule } from './auth/auth.module.js';
 import { BillingModule } from './billing/billing.module.js';
 import { BriefingsModule } from './briefings/briefings.module.js';
 import { CaptureModule } from './capture/capture.module.js';
+import { CasesModule } from './cases/cases.module.js';
 import { CoachingModule } from './coaching/coaching.module.js';
 import { CrmModule } from './crm/crm.module.js';
 import { IntegrationsModule } from './integrations/integrations.module.js';
@@ -34,6 +35,7 @@ import { RoleplayModule } from './roleplay/roleplay.module.js';
     CrmModule,
     ActionsModule,
     BriefingsModule,
+    CasesModule,
   ],
   controllers: [AppController],
   providers: [AppService],

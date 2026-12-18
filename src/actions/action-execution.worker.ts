@@ -80,7 +80,11 @@ export class ActionExecutionWorker implements OnModuleInit, OnModuleDestroy {
   }
 
   onModuleInit(): void {
-    if (process.env.NODE_ENV === 'test' || process.env.VITEST === 'true') {
+    if (
+      process.env.NODE_ENV === 'test' ||
+      process.env.VITEST === 'true' ||
+      process.env.ENABLE_LEGACY_SALES_WORKERS !== 'true'
+    ) {
       return;
     }
     this.pollTimer = setInterval(() => {

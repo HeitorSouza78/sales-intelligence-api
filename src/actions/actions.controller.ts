@@ -2,6 +2,7 @@ import {
   Body,
   Controller,
   Get,
+  GoneException,
   Param,
   ParseUUIDPipe,
   Patch,
@@ -21,7 +22,6 @@ import {
   ApproveActionsDto,
   CreateApprovalLinkDto,
   RejectActionDto,
-  SubmitApprovalLinkDto,
   UpdateProposedActionDto,
 } from './dto/actions.dto.js';
 
@@ -141,31 +141,26 @@ export class ActionsController {
     return this.actionsService.createApprovalLink(req.user, dto.meetingId);
   }
 
-  // ─── Rotas Públicas de Aprovação 1-Toque (token SHA-256) ──────────
+  // ─── Rotas Públicas Desativadas (Política de Sigilo Processual) ──────────
 
   @Get('approve-link/:token')
-  getApprovalLinkContext(@Param('token') token: string) {
-    return this.actionsService.getApprovalLinkContext(token);
+  getApprovalLinkContext() {
+    throw new GoneException(
+      'Links públicos sem autenticação foram desativados por política de sigilo processual.',
+    );
   }
 
   @Get('approve-link/:token/deals')
-  searchDealsByApprovalToken(
-    @Param('token') token: string,
-    @Query('q') q?: string,
-  ) {
-    return this.actionsService.searchDealsByApprovalToken(token, q);
+  searchDealsByApprovalToken() {
+    throw new GoneException(
+      'Links públicos sem autenticação foram desativados por política de sigilo processual.',
+    );
   }
 
   @Post('approve-link/:token/submit')
-  submitApprovalLink(
-    @Param('token') token: string,
-    @Body() dto: SubmitApprovalLinkDto,
-    @Req() req: Request,
-  ) {
-    return this.actionsService.submitApprovalLink(
-      token,
-      dto,
-      extractAuditMeta(req),
+  submitApprovalLink() {
+    throw new GoneException(
+      'Links públicos sem autenticação foram desativados por política de sigilo processual.',
     );
   }
 }

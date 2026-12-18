@@ -25,6 +25,7 @@ import { RolesGuard } from '../auth/roles.guard.js';
 import { TrialDemoSeederService } from '../auth/trial-demo-seeder.service.js';
 import { AccountsService } from '../briefings/accounts.service.js';
 import { LinkMeetingAccountDto } from '../briefings/dto/briefings.dto.js';
+import { LinkMeetingCaseDto } from '../cases/dto/cases.dto.js';
 import { AwsWebhookDto } from './dto/aws-webhook.dto.js';
 import {
   type ConfirmAudioUploadResponse,
@@ -113,7 +114,17 @@ export class MeetingsController {
     @Req() req: AuthenticatedRequest,
     @Param('id', ParseUUIDPipe) id: string,
   ): Promise<MeetingDetailResponse> {
-    return this.meetingsService.findOneById(id, req.user);
+    return this.meetingsService.findOneById(id, req.user, req);
+  }
+
+  @Patch(':id/case')
+  @UseGuards(JwtAuthGuard)
+  linkCase(
+    @Req() req: AuthenticatedRequest,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: LinkMeetingCaseDto,
+  ) {
+    return this.meetingsService.linkMeetingToCase(id, req.user, dto, req);
   }
 
   @Patch(':id/account')
@@ -137,7 +148,7 @@ export class MeetingsController {
     @Req() req: AuthenticatedRequest,
     @Param('id', ParseUUIDPipe) id: string,
   ): Promise<{ deleted: true; s3ObjectsDeleted: number }> {
-    return this.meetingsService.removeById(id, req.user);
+    return this.meetingsService.removeById(id, req.user, req);
   }
 
   @Post(':id/reprocess')
@@ -170,7 +181,7 @@ export class MeetingsController {
     @Req() req: AuthenticatedRequest,
     @Body() dto: CreateUploadUrlDto,
   ): Promise<UploadUrlResponse> {
-    return this.meetingsService.createUploadUrl(req.user, dto);
+    return this.meetingsService.createUploadUrl(req.user, dto, req);
   }
 
   @Post(':id/confirm-audio-upload')

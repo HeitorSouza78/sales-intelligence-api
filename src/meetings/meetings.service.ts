@@ -33,6 +33,8 @@ import { ActionsService } from '../actions/actions.service.js';
 import {
   ActionItemType,
   BotStatus,
+  CaseAuditAction,
+  MediaRetentionPolicy,
   MediaType,
   MeetingSource,
   MeetingStatus,
@@ -42,7 +44,11 @@ import {
   UsageEventType,
   UserRole,
 } from '@prisma/client';
+import type { Request } from 'express';
 import { SemanticMemoryService } from '../briefings/semantic-memory.service.js';
+import { CaseAccessService } from '../cases/case-access.service.js';
+import type { LinkMeetingCaseDto } from '../cases/dto/cases.dto.js';
+import { MediaRetentionWorker } from '../cases/media-retention.worker.js';
 import type { AuthenticatedUser } from '../auth/jwt-auth.guard.js';
 import { toAwsPlanMeta } from '../billing/plan-catalog.js';
 import { QuotaService } from '../billing/quota.service.js';
@@ -156,11 +162,24 @@ export interface MeetingDetailResponse {
   organizationId: string;
   title: string;
   scheduledAt: Date;
-  videoUrl: string;
-  mediaUrl: string;
+  videoUrl: string | null;
+  mediaUrl: string | null;
   mediaType: MediaType;
   mediaMimeType: string | null;
   audioUrl: string | null;
+  mediaPurgedAt: Date | null;
+  mediaPurgedReason: string | null;
+  caseId: string | null;
+  hearingLabel: string | null;
+  legalCase: {
+    id: string;
+    title: string;
+    cnjNumber: string | null;
+    area: string;
+    court: string;
+    isSecretJustice: boolean;
+    mediaRetentionPolicy: MediaRetentionPolicy;
+  } | null;
   status: MeetingStatus;
   source: MeetingSource;
   botStatus: BotStatus | null;
@@ -323,6 +342,8 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
     @Optional() private readonly usageLedgerService?: UsageLedgerService,
     @Optional() private readonly actionsService?: ActionsService,
     @Optional() private readonly semanticMemory?: SemanticMemoryService,
+    @Optional() private readonly caseAccess?: CaseAccessService,
+    @Optional() private readonly mediaRetentionWorker?: MediaRetentionWorker,
   ) {
     this.bucket = config.getOrThrow<string>('S3_BUCKET_NAME');
     const awsRegion = config.getOrThrow<string>('AWS_REGION');
@@ -529,20 +550,38 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
   async removeById(
     id: string,
     actor: AuthenticatedUser,
+    req?: Request,
   ): Promise<{ deleted: true; s3ObjectsDeleted: number }> {
     const meeting = await this.prisma.meeting.findFirst({
       where: { id, organizationId: actor.organizationId },
-      select: { id: true, userId: true },
+      select: { id: true, userId: true, caseId: true, hearingLabel: true },
     });
 
     if (!meeting) {
       throw new NotFoundException(`Meeting ${id} not found`);
     }
 
-    if (actor.role !== UserRole.MANAGER && meeting.userId !== actor.id) {
+    if (meeting.caseId && this.caseAccess) {
+      await this.caseAccess.assertCanReadCase(actor, meeting.caseId);
+    } else if (actor.role !== UserRole.MANAGER && meeting.userId !== actor.id) {
       throw new ForbiddenException(
         'Você só tem permissão para excluir as próprias reuniões.',
       );
+    }
+
+    if (meeting.caseId && this.caseAccess) {
+      await this.caseAccess
+        .recordAudit({
+          organizationId: actor.organizationId,
+          caseId: meeting.caseId,
+          userId: actor.id,
+          action: CaseAuditAction.DELETE_HEARING,
+          resourceType: 'HEARING',
+          resourceId: meeting.id,
+          req,
+          metadata: { hearingLabel: meeting.hearingLabel ?? null },
+        })
+        .catch(() => undefined);
     }
 
     // Exclusão real em cascata no S3 (conformidade LGPD): apaga original.mp4, audio.mp3 e demais artefatos do prefixo
@@ -708,6 +747,7 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
   async findOneById(
     id: string,
     actor: AuthenticatedUser,
+    req?: Request,
   ): Promise<MeetingDetailResponse> {
     const meeting = await this.prisma.meeting.findFirst({
       where: { id, organizationId: actor.organizationId },
@@ -721,6 +761,17 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
         prospectAccount: {
           select: { id: true, name: true, domain: true },
         },
+        legalCase: {
+          select: {
+            id: true,
+            title: true,
+            cnjNumber: true,
+            area: true,
+            court: true,
+            isSecretJustice: true,
+            mediaRetentionPolicy: true,
+          },
+        },
         complianceScore: true,
         actionItems: {
           orderBy: { createdAt: 'asc' },
@@ -732,20 +783,40 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
       throw new NotFoundException(`Meeting ${id} not found`);
     }
 
-    if (actor.role !== UserRole.MANAGER && meeting.userId !== actor.id) {
+    // Se a mídia pertence a um processo, aplica ACL de Segredo de Justiça
+    if (meeting.caseId && this.caseAccess) {
+      await this.caseAccess.assertCanReadCase(actor, meeting.caseId);
+    } else if (actor.role !== UserRole.MANAGER && meeting.userId !== actor.id) {
       throw new ForbiddenException(
         'Você só tem permissão para visualizar as próprias reuniões.',
       );
     }
 
-    const mediaSourceUri =
-      meeting.mediaType === MediaType.AUDIO
-        ? meeting.mediaS3Key
-          ? `s3://${this.bucket}/${meeting.mediaS3Key}`
-          : meeting.audioUrl ||
-            `s3://${this.bucket}/meetings/${meeting.userId}/${meeting.id}/audio.mp3`
-        : meeting.videoUrl;
-    const signedMediaUrl = await this.generateReadPresignedUrl(mediaSourceUri);
+    let signedMediaUrl: string | null = null;
+    if (!meeting.mediaPurgedAt) {
+      const mediaSourceUri =
+        meeting.mediaType === MediaType.AUDIO
+          ? meeting.mediaS3Key
+            ? `s3://${this.bucket}/${meeting.mediaS3Key}`
+            : meeting.audioUrl ||
+              `s3://${this.bucket}/meetings/${meeting.userId}/${meeting.id}/audio.mp3`
+          : meeting.videoUrl;
+      signedMediaUrl = await this.generateReadPresignedUrl(mediaSourceUri);
+
+      if (meeting.caseId && this.caseAccess) {
+        await this.caseAccess
+          .recordAudit({
+            organizationId: actor.organizationId,
+            caseId: meeting.caseId,
+            userId: actor.id,
+            action: CaseAuditAction.PLAY_MEDIA,
+            resourceType: 'HEARING',
+            resourceId: meeting.id,
+            req,
+          })
+          .catch(() => undefined);
+      }
+    }
 
     return {
       id: meeting.id,
@@ -757,6 +828,11 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
       mediaType: meeting.mediaType ?? MediaType.VIDEO,
       mediaMimeType: meeting.mediaMimeType ?? null,
       audioUrl: meeting.audioUrl,
+      mediaPurgedAt: meeting.mediaPurgedAt ?? null,
+      mediaPurgedReason: meeting.mediaPurgedReason ?? null,
+      caseId: meeting.caseId ?? null,
+      hearingLabel: meeting.hearingLabel ?? null,
+      legalCase: meeting.legalCase ?? null,
       status: meeting.status,
       source: meeting.source ?? MeetingSource.MANUAL_UPLOAD,
       botStatus: meeting.botStatus ?? null,
@@ -864,6 +940,7 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
   async createUploadUrl(
     actor: AuthenticatedUser,
     dto: CreateUploadUrlDto,
+    req?: Request,
   ): Promise<UploadUrlResponse> {
     // Defesa em profundidade: revalida mesmo com o ValidationPipe.
     if (!Number.isInteger(dto.fileSize) || dto.fileSize <= 0) {
@@ -938,6 +1015,10 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
     }
 
     await this.quotaService?.assertCanUploadMeeting(actor.organizationId);
+
+    if (dto.caseId && this.caseAccess) {
+      await this.caseAccess.assertCanReadCase(actor, dto.caseId);
+    }
 
     const user = await this.prisma.user.findUnique({
       where: { id: actor.id },
@@ -1041,6 +1122,10 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
               }
             : {}),
           ...(resolvedPlaybookId ? { playbookId: resolvedPlaybookId } : {}),
+          ...(dto.caseId ? { caseId: dto.caseId } : {}),
+          ...(dto.hearingLabel?.trim()
+            ? { hearingLabel: dto.hearingLabel.trim() }
+            : {}),
         },
       });
     } catch (error) {
@@ -1052,6 +1137,24 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
       }
       this.logger.error('Failed to create meeting', error);
       throw new InternalServerErrorException('Could not create meeting');
+    }
+
+    if (dto.caseId && this.caseAccess) {
+      await this.caseAccess
+        .recordAudit({
+          organizationId: actor.organizationId,
+          caseId: dto.caseId,
+          userId: actor.id,
+          action: CaseAuditAction.UPLOAD_HEARING,
+          resourceType: 'HEARING',
+          resourceId: meetingId,
+          req,
+          metadata: {
+            mediaType: resolvedMediaType,
+            hearingLabel: dto.hearingLabel?.trim() || null,
+          },
+        })
+        .catch(() => undefined);
     }
 
     return {
@@ -1557,8 +1660,15 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
         this.webhookOutboxWorker?.triggerSoon();
       }
 
-      // Gera propostas de ações pós-call (CRM + Follow-up) de forma idempotente
-      if (this.actionsService && targetStatus === MeetingStatus.COMPLETED) {
+      const legacySalesEnabled =
+        process.env.ENABLE_LEGACY_SALES_WORKERS === 'true';
+
+      // Gera propostas de ações pós-call (legado vendas — somente se flag explícita estiver ativa)
+      if (
+        legacySalesEnabled &&
+        this.actionsService &&
+        targetStatus === MeetingStatus.COMPLETED
+      ) {
         await this.actionsService
           .generateProposalsForMeeting(dto.meetingId)
           .catch((err) => {
@@ -1570,8 +1680,12 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
           });
       }
 
-      // Indexa transcrição em chunks vetoriais pgvector (degradação graciosa se embedding falhar)
-      if (this.semanticMemory && targetStatus === MeetingStatus.COMPLETED) {
+      // Indexa transcrição em chunks de ProspectAccount (legado vendas — somente se flag estiver ativa)
+      if (
+        legacySalesEnabled &&
+        this.semanticMemory &&
+        targetStatus === MeetingStatus.COMPLETED
+      ) {
         await this.semanticMemory
           .indexMeetingTranscript(dto.meetingId)
           .catch((err) => {
@@ -1581,6 +1695,47 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
               }`,
             );
           });
+      }
+
+      // Retenção Efêmera Jurídica: se o processo exige IMMEDIATE_AFTER_TRANSCRIPT,
+      // apaga imediatamente o vídeo/áudio do S3 preservando a transcrição no banco.
+      if (
+        targetStatus === MeetingStatus.COMPLETED &&
+        this.mediaRetentionWorker
+      ) {
+        const linkedMeeting = await this.prisma.meeting.findUnique({
+          where: { id: dto.meetingId },
+          select: {
+            id: true,
+            organizationId: true,
+            userId: true,
+            caseId: true,
+            mediaPurgedAt: true,
+            legalCase: { select: { mediaRetentionPolicy: true } },
+          },
+        });
+        if (
+          linkedMeeting?.caseId &&
+          !linkedMeeting.mediaPurgedAt &&
+          linkedMeeting.legalCase?.mediaRetentionPolicy ===
+            MediaRetentionPolicy.IMMEDIATE_AFTER_TRANSCRIPT
+        ) {
+          await this.mediaRetentionWorker
+            .purgeMeetingMedia({
+              meetingId: linkedMeeting.id,
+              organizationId: linkedMeeting.organizationId,
+              userId: linkedMeeting.userId,
+              caseId: linkedMeeting.caseId,
+              reason: MediaRetentionPolicy.IMMEDIATE_AFTER_TRANSCRIPT,
+            })
+            .catch((err) => {
+              this.logger.warn(
+                `Falha ao aplicar purga imediata de mídia para meetingId=${dto.meetingId}: ${
+                  err instanceof Error ? err.message : String(err)
+                }`,
+              );
+            });
+        }
       }
 
       if (this.usageLedgerService && targetStatus === MeetingStatus.COMPLETED) {
@@ -1819,6 +1974,61 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
       ...stored,
       cached: false,
     };
+  }
+
+  async linkMeetingToCase(
+    id: string,
+    actor: AuthenticatedUser,
+    dto: LinkMeetingCaseDto,
+    req?: Request,
+  ) {
+    const meeting = await this.prisma.meeting.findFirst({
+      where: { id, organizationId: actor.organizationId },
+      select: { id: true, userId: true, caseId: true },
+    });
+    if (!meeting) {
+      throw new NotFoundException(`Meeting ${id} not found`);
+    }
+    if (actor.role !== UserRole.MANAGER && meeting.userId !== actor.id) {
+      throw new ForbiddenException(
+        'Você só pode alterar o vínculo das próprias gravações.',
+      );
+    }
+
+    if (dto.caseId && this.caseAccess) {
+      await this.caseAccess.assertCanReadCase(actor, dto.caseId);
+    }
+
+    const updated = await this.prisma.meeting.update({
+      where: { id: meeting.id },
+      data: {
+        ...(dto.caseId !== undefined ? { caseId: dto.caseId } : {}),
+        ...(dto.hearingLabel !== undefined
+          ? { hearingLabel: dto.hearingLabel?.trim() || null }
+          : {}),
+      },
+      select: { id: true, caseId: true, hearingLabel: true },
+    });
+
+    if (dto.caseId && this.caseAccess) {
+      await this.caseAccess
+        .recordAudit({
+          organizationId: actor.organizationId,
+          caseId: dto.caseId,
+          userId: actor.id,
+          action: CaseAuditAction.UPLOAD_HEARING,
+          resourceType: 'HEARING',
+          resourceId: meeting.id,
+          req,
+          metadata: {
+            linkedExisting: true,
+            hearingLabel: updated.hearingLabel,
+          },
+        })
+        .catch(() => undefined);
+    }
+
+    return updated;
   }
 
   /**
