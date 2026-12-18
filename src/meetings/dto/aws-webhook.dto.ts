@@ -492,4 +492,9 @@ export class AwsWebhookDto {
   @ValidateNested()
   @Type(() => AiTelemetryDto)
   aiTelemetry?: AiTelemetryDto;
+
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(200)
+  proceduralIncidents?: Array<Record<string, unknown>>;
 }

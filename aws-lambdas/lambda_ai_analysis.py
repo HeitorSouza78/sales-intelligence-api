@@ -61,10 +61,52 @@ WEBHOOK_URL: Final[str] = os.environ.get(
 WEBHOOK_SECRET: Final[str] = os.environ.get("WEBHOOK_SECRET", "").strip()
 
 DEEPGRAM_API_KEY: Final[str] = os.environ.get("DEEPGRAM_API_KEY", "").strip()
-DEEPGRAM_LISTEN_URL: Final[str] = (
-    "https://api.deepgram.com/v1/listen"
-    "?model=nova-2&language=pt-BR&smart_format=true&diarize=true&utterances=true&mip_opt_out=true"
+DEEPGRAM_LEGAL_KEYWORDS_ENABLED: Final[bool] = (
+    os.environ.get("DEEPGRAM_LEGAL_KEYWORDS_ENABLED", "true").strip().lower()
+    not in {"0", "false", "no", "off"}
 )
+DEEPGRAM_LEGAL_KEYWORDS: Final[tuple[str, ...]] = (
+    "preposto:2",
+    "reclamante:2",
+    "reclamada:2",
+    "contradita:2",
+    "intrajornada:2",
+    "insalubridade:2",
+    "periculosidade:2",
+    "holerite:2",
+    "contestação:2",
+    "acareação:2",
+    "cerceamento:2",
+    "informante:2",
+    "saneamento:1.5",
+    "inadimplemento:1.5",
+    "TRT:1.5",
+    "PJe:1.5",
+)
+
+
+def build_deepgram_listen_url(enable_legal_keywords: bool | None = None) -> str:
+    params: list[tuple[str, str]] = [
+        ("model", "nova-2"),
+        ("language", "pt-BR"),
+        ("smart_format", "true"),
+        ("punctuate", "true"),
+        ("diarize", "true"),
+        ("utterances", "true"),
+        ("mip_opt_out", "true"),
+    ]
+    use_keywords = (
+        DEEPGRAM_LEGAL_KEYWORDS_ENABLED
+        if enable_legal_keywords is None
+        else enable_legal_keywords
+    )
+    if use_keywords:
+        for kw in DEEPGRAM_LEGAL_KEYWORDS:
+            params.append(("keywords", kw))
+    return f"https://api.deepgram.com/v1/listen?{urllib.parse.urlencode(params)}"
+
+
+DEEPGRAM_LISTEN_URL: Final[str] = build_deepgram_listen_url()
 DEEPGRAM_TIMEOUT_SEC: Final[int] = int(os.environ.get("DEEPGRAM_TIMEOUT_SEC", "120"))
 
 TRANSCRIBE_LANGUAGE_CODE: Final[str] = "pt-BR"
@@ -434,7 +476,7 @@ def transcribe_via_deepgram(
         audio_bytes = audio_path.read_bytes()
 
         req = urllib.request.Request(
-            url=DEEPGRAM_LISTEN_URL,
+            url=build_deepgram_listen_url(),
             data=audio_bytes,
             headers={
                 "Authorization": f"Token {api_key}",
@@ -1612,10 +1654,70 @@ def _format_notes(summary: str, keywords: list[str]) -> str:
     return f"Resumo: {summary}\n\nPalavras-chave: {keywords_formatted}"
 
 
+PROCEDURAL_INCIDENT_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
+    ("CONTRADITA", "Contradita de Testemunha", r"\bcontradit[a-zçãõ]*\b"),
+    ("PROTESTO", "Protesto em Ata", r"\bprotest[oa]s?\b"),
+    (
+        "INDEFERIMENTO_PERGUNTA",
+        "Indeferimento de Pergunta",
+        r"\bindefir[oa]\b|\bindeferid[ao]s?\b|\bindeferimento\b",
+    ),
+    ("CERCEAMENTO_DEFESA", "Cerceamento de Defesa", r"\bcerceamento\b"),
+    ("PELA_ORDEM", "Questão de Ordem", r"\bpela\s+ordem\b"),
+    (
+        "SUSPEICAO_IMPEDIMENTO",
+        "Suspeição / Impedimento",
+        r"\bsuspei[cç][aã]o\b|\bimpedimento\b|\bamigo\s+[ií]ntimo\b",
+    ),
+    ("ACAREACAO", "Pedido de Acareação", r"\bacarea[cç][aã]o\b"),
+    (
+        "COMPROMISSO_LEGAL",
+        "Compromisso Legal / Advertência",
+        r"\bcompromisso\s+legal\b|\bsem\s+compromisso\b|\bouvid[ao]\s+como\s+informante\b",
+    ),
+)
+
+
+def detect_procedural_incidents(
+    segments: list[TranscriptSegment] | None,
+) -> list[dict[str, Any]]:
+    """Varredura determinística de incidentes processuais nos segmentos numerados."""
+    if not segments:
+        return []
+    numbered = assign_segment_ids(segments)
+    incidents: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str]] = set()
+    for seg in numbered:
+        text = str(seg.get("text") or "").strip()
+        if not text:
+            continue
+        seg_id = str(seg.get("segmentId") or "")
+        start_sec = int(round(max(0.0, float(seg.get("startSeconds") or 0.0))))
+        speaker = str(seg.get("speaker") or "").strip() or None
+        for inc_type, label, pattern in PROCEDURAL_INCIDENT_PATTERNS:
+            if re.search(pattern, text, flags=re.IGNORECASE):
+                dedup = (seg_id, inc_type)
+                if dedup in seen_keys:
+                    continue
+                seen_keys.add(dedup)
+                item: dict[str, Any] = {
+                    "type": inc_type,
+                    "label": label,
+                    "segmentId": seg_id,
+                    "timestampSeconds": start_sec,
+                    "verbatimQuote": text[:400],
+                }
+                if speaker:
+                    item["speaker"] = speaker
+                incidents.append(item)
+    return incidents
+
+
 def send_webhook(
     source: SourceAudio,
     analysis: BedrockAnalysisResult,
     transcript_segments: list[TranscriptSegment] | None = None,
+    procedural_incidents: list[dict[str, Any]] | None = None,
 ) -> None:
     if not WEBHOOK_URL:
         raise PipelineAnalysisError("Variável de ambiente WEBHOOK_URL não configurada.")
@@ -1653,6 +1755,8 @@ def send_webhook(
         payload["whatsappKit"] = analysis["whatsappKit"]
     if analysis.get("aiTelemetry"):
         payload["aiTelemetry"] = analysis["aiTelemetry"]
+    if procedural_incidents:
+        payload["proceduralIncidents"] = procedural_incidents  # type: ignore[typeddict-unknown-key]
 
     body_bytes = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
@@ -1745,7 +1849,13 @@ def process_audio_record(record: dict[str, Any]) -> str:
     telemetry["stageTimingsMs"] = timings
     analysis["aiTelemetry"] = telemetry
 
-    send_webhook(source, analysis, transcript_segments=transcript_segments)
+    procedural_incidents = detect_procedural_incidents(transcript_segments)
+    send_webhook(
+        source,
+        analysis,
+        transcript_segments=transcript_segments,
+        procedural_incidents=procedural_incidents,
+    )
     return source.meeting_id
 
 

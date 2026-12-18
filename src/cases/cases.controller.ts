@@ -19,8 +19,13 @@ import {
   type AuthenticatedUser,
   JwtAuthGuard,
 } from '../auth/jwt-auth.guard.js';
+import { CaseAnalysisService } from './case-analysis.service.js';
 import { CaseDocumentsService } from './case-documents.service.js';
 import { CasesService } from './cases.service.js';
+import {
+  ReviewCaseFindingDto,
+  RunCaseAnalysisDto,
+} from './dto/case-analysis.dto.js';
 import {
   AddCaseMemberDto,
   CreateLegalCaseDto,
@@ -36,7 +41,13 @@ export class CasesController {
   constructor(
     private readonly casesService: CasesService,
     private readonly documentsService: CaseDocumentsService,
+    private readonly analysisService: CaseAnalysisService,
   ) {}
+
+  @Get('theses')
+  listTheses(@Query('area') area?: LegalArea) {
+    return this.analysisService.listTheses(area || undefined);
+  }
 
   @Get()
   listCases(
@@ -162,5 +173,48 @@ export class CasesController {
     @Param('docId', ParseUUIDPipe) docId: string,
   ) {
     return this.documentsService.deleteDocument(req.user, id, docId, req);
+  }
+
+  @Get(':id/analyses')
+  listAnalyses(
+    @Req() req: AuthedReq,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
+    return this.analysisService.listAnalyses(req.user, id);
+  }
+
+  @Get(':id/analyses/latest')
+  getLatestAnalysis(
+    @Req() req: AuthedReq,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
+    return this.analysisService.getLatestAnalysis(req.user, id);
+  }
+
+  @Post(':id/analyses')
+  runAnalysis(
+    @Req() req: AuthedReq,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: RunCaseAnalysisDto,
+  ) {
+    return this.analysisService.runAnalysis(req.user, id, dto, req);
+  }
+
+  @Patch(':id/analyses/:analysisId/findings/:findingId/review')
+  reviewFinding(
+    @Req() req: AuthedReq,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Param('analysisId', ParseUUIDPipe) analysisId: string,
+    @Param('findingId') findingId: string,
+    @Body() dto: ReviewCaseFindingDto,
+  ) {
+    return this.analysisService.reviewFinding(
+      req.user,
+      id,
+      analysisId,
+      findingId,
+      dto,
+      req,
+    );
   }
 }

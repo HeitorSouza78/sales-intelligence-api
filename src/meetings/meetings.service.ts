@@ -1614,6 +1614,12 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
                       dto.transcriptSegments as unknown as Prisma.InputJsonValue,
                   }
                 : {}),
+              ...(dto.proceduralIncidents !== undefined
+                ? {
+                    proceduralIncidents:
+                      dto.proceduralIncidents as unknown as Prisma.InputJsonValue,
+                  }
+                : {}),
               ...(dto.objections !== undefined
                 ? {
                     objections:

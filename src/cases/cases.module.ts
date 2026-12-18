@@ -1,7 +1,9 @@
 import { Module } from '@nestjs/common';
+import { BillingModule } from '../billing/billing.module.js';
 import { BriefingsModule } from '../briefings/briefings.module.js';
 import { PrismaModule } from '../prisma/prisma.module.js';
 import { CaseAccessService } from './case-access.service.js';
+import { CaseAnalysisService } from './case-analysis.service.js';
 import { CaseDocumentsService } from './case-documents.service.js';
 import { CasePdfParserService } from './case-pdf-parser.service.js';
 import { CasesController } from './cases.controller.js';
@@ -9,12 +11,13 @@ import { CasesService } from './cases.service.js';
 import { MediaRetentionWorker } from './media-retention.worker.js';
 
 @Module({
-  imports: [PrismaModule, BriefingsModule],
+  imports: [PrismaModule, BriefingsModule, BillingModule],
   controllers: [CasesController],
   providers: [
     CaseAccessService,
     CasePdfParserService,
     CaseDocumentsService,
+    CaseAnalysisService,
     CasesService,
     MediaRetentionWorker,
   ],
@@ -22,6 +25,7 @@ import { MediaRetentionWorker } from './media-retention.worker.js';
     CaseAccessService,
     CasePdfParserService,
     CaseDocumentsService,
+    CaseAnalysisService,
     CasesService,
     MediaRetentionWorker,
   ],

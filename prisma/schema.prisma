@@ -95,6 +95,7 @@ enum UsageEventType {
   ROLEPLAY_TURN
   ROLEPLAY_FINISH
   CASE_DOCUMENT_EXTRACTION
+  CASE_CROSS_ANALYSIS
 }
 
 enum LegalArea {
@@ -167,6 +168,15 @@ enum CaseAuditAction {
   LABEL_SPEAKERS
   EDIT_TRANSCRIPT
   VERIFY_SEGMENT
+  RUN_CROSS_ANALYSIS
+  VERIFY_FINDING
+}
+
+enum CaseAnalysisStatus {
+  PENDING
+  RUNNING
+  COMPLETED
+  FAILED
 }
 
 enum CrmProvider {
@@ -242,6 +252,7 @@ model Organization {
   caseDocuments       CaseDocument[]
   caseDocumentChunks  CaseDocumentChunk[]
   caseAuditLogs       CaseAuditLog[]
+  caseAnalyses        CaseAnalysis[]
 
   @@map("organizations")
 }
@@ -352,6 +363,7 @@ model Meeting {
   transcriptEditsCount        Int           @default(0)
   humanReviewedSegmentsCount  Int           @default(0)
   citationReviews             Json?
+  proceduralIncidents         Json?
   createdAt                   DateTime      @default(now())
   updatedAt                   DateTime      @updatedAt
 
@@ -737,6 +749,7 @@ model LegalCase {
   documentChunks CaseDocumentChunk[]
   meetings       Meeting[]
   auditLogs      CaseAuditLog[]
+  analyses       CaseAnalysis[]
 
   @@index([organizationId, createdAt])
   @@index([organizationId, area, court])
@@ -829,4 +842,31 @@ model CaseAuditLog {
   @@index([caseId, createdAt])
   @@index([organizationId, createdAt])
   @@map("case_audit_logs")
+}
+
+model CaseAnalysis {
+  id                       String             @id @default(uuid()) @db.Uuid
+  organizationId           String             @db.Uuid
+  caseId                   String             @db.Uuid
+  createdByUserId          String             @db.Uuid
+  status                   CaseAnalysisStatus @default(PENDING)
+  modelId                  String?
+  selectedTheses           Json               @default("[]")
+  customPoints             String?
+  result                   Json?
+  findingReviews           Json               @default("{}")
+  discardedUnanchoredCount Int                @default(0)
+  inputTokens              Int?
+  outputTokens             Int?
+  durationMs               Int?
+  errorMessage             String?
+  createdAt                DateTime           @default(now())
+  updatedAt                DateTime           @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  legalCase    LegalCase    @relation(fields: [caseId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, caseId, createdAt])
+  @@index([caseId, status])
+  @@map("case_analyses")
 }

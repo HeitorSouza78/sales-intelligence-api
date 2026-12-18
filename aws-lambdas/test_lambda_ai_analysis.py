@@ -58,6 +58,49 @@ class TestLambdaAiAnalysisGuardrails(unittest.TestCase):
         self.assertIn("mip_opt_out=true", mod.DEEPGRAM_LISTEN_URL)
         self.assertIn("diarize=true", mod.DEEPGRAM_LISTEN_URL)
         self.assertIn("model=nova-2", mod.DEEPGRAM_LISTEN_URL)
+        self.assertIn("punctuate=true", mod.DEEPGRAM_LISTEN_URL)
+        self.assertIn("keywords=preposto%3A2", mod.DEEPGRAM_LISTEN_URL)
+        self.assertIn("keywords=contradita%3A2", mod.DEEPGRAM_LISTEN_URL)
+        self.assertIn("keywords=intrajornada%3A2", mod.DEEPGRAM_LISTEN_URL)
+
+        url_without_kw = mod.build_deepgram_listen_url(enable_legal_keywords=False)
+        self.assertIn("mip_opt_out=true", url_without_kw)
+        self.assertNotIn("keywords=", url_without_kw)
+
+    def test_detect_procedural_incidents_deterministic(self) -> None:
+        hearing_segments = mod.assign_segment_ids(
+            [
+                {
+                    "startSeconds": 12.4,
+                    "endSeconds": 18.0,
+                    "speaker": "Speaker 1",
+                    "text": "Excelência, apresento contradita à testemunha por ser amigo íntimo do sócio.",
+                },
+                {
+                    "startSeconds": 25.0,
+                    "endSeconds": 30.0,
+                    "speaker": "Speaker 0",
+                    "text": "Indefiro a pergunta por ser impertinente ao objeto da lide.",
+                },
+                {
+                    "startSeconds": 31.2,
+                    "endSeconds": 36.0,
+                    "speaker": "Speaker 2",
+                    "text": "Requeiro que conste em ata meus protestos por cerceamento de defesa.",
+                },
+            ]
+        )
+
+        incidents = mod.detect_procedural_incidents(hearing_segments)
+        types_found = {inc["type"] for inc in incidents}
+        self.assertIn("CONTRADITA", types_found)
+        self.assertIn("INDEFERIMENTO_PERGUNTA", types_found)
+        self.assertIn("PROTESTO", types_found)
+        self.assertIn("CERCEAMENTO_DEFESA", types_found)
+
+        contradita = next(i for i in incidents if i["type"] == "CONTRADITA")
+        self.assertEqual(contradita["segmentId"], "S001")
+        self.assertEqual(contradita["timestampSeconds"], 12)
 
     def test_timestamp_resolved_deterministically_from_segment_id(self) -> None:
         raw_json = json.dumps(
