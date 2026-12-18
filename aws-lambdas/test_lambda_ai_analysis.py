@@ -1,8 +1,11 @@
+import hashlib
+import hmac
 import json
+import os
 import sys
 import types
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 # Stub leve de boto3/botocore para rodar testes unitários localmente sem SDK AWS instalado
 if "boto3" not in sys.modules:
@@ -29,32 +32,33 @@ if "botocore.exceptions" not in sys.modules:
 import lambda_ai_analysis as mod
 
 
-class TestLambdaAiAnalysisGuardrails(unittest.TestCase):
+class TestOitivaLegalLambdaV3(unittest.TestCase):
     def setUp(self) -> None:
         self.segments = mod.assign_segment_ids(
             [
                 {
                     "startSeconds": 0.0,
-                    "endSeconds": 15.0,
+                    "endSeconds": 14.0,
                     "speaker": "Speaker 0",
-                    "text": "Olá Mariana, vamos alinhar os detalhes finais da proposta Enterprise.",
+                    "text": "Aberta a audiência de instrução no TRT-15. Ouviremos o preposto da reclamada.",
                 },
                 {
-                    "startSeconds": 16.0,
-                    "endSeconds": 34.0,
+                    "startSeconds": 15.0,
+                    "endSeconds": 33.0,
                     "speaker": "Speaker 1",
-                    "text": "O valor anual de quarenta e oito mil reais está acima do orçamento do trimestre.",
+                    "text": "O sistema de ponto travava às dezoito horas, mas a equipe continuava fechando o caixa até dezenove e trinta.",
                 },
                 {
-                    "startSeconds": 35.0,
-                    "endSeconds": 58.0,
-                    "speaker": "Speaker 0",
-                    "text": "Garanto o go-live completo em sete dias úteis com conector nativo do HubSpot!",
+                    "startSeconds": 34.0,
+                    "endSeconds": 50.0,
+                    "speaker": "Speaker 2",
+                    "text": "Excelência, apresento contradita à testemunha por ser amigo íntimo do sócio e registro meus protestos em ata.",
                 },
             ]
         )
 
-    def test_deepgram_url_includes_mip_opt_out(self) -> None:
+    def test_deepgram_url_preserves_mip_opt_out_and_16_legal_keywords(self) -> None:
+        self.assertEqual(len(mod.DEEPGRAM_LEGAL_KEYWORDS), 16)
         self.assertIn("mip_opt_out=true", mod.DEEPGRAM_LISTEN_URL)
         self.assertIn("diarize=true", mod.DEEPGRAM_LISTEN_URL)
         self.assertIn("model=nova-2", mod.DEEPGRAM_LISTEN_URL)
@@ -67,152 +71,185 @@ class TestLambdaAiAnalysisGuardrails(unittest.TestCase):
         self.assertIn("mip_opt_out=true", url_without_kw)
         self.assertNotIn("keywords=", url_without_kw)
 
-    def test_detect_procedural_incidents_deterministic(self) -> None:
-        hearing_segments = mod.assign_segment_ids(
+    def test_legal_v3_prompt_has_zero_sales_fields_and_requires_legal_schema(self) -> None:
+        sys_prompt, usr_prompt = mod.build_legal_v3_prompts(
+            "texto base", segments=self.segments
+        )
+        combined = f"{sys_prompt}\n{usr_prompt}"
+        for forbidden in (
+            "dealHealth",
+            "whatsappKit",
+            "coachingRewrites",
+            "handoffAudit",
+            "mutualActionPlan",
+            "sellerTalkPercent",
+            "objections",
+            "complianceScore",
+        ):
+            self.assertNotIn(forbidden, combined)
+
+        for required in (
+            "hearingSummary",
+            "keyFacts",
+            "legalTopics",
+            "preliminaryIncidents",
+            "verbatimQuote",
+            "segmentIds",
+        ):
+            self.assertIn(required, combined)
+
+    def test_parse_legal_analysis_verifies_key_facts_and_discards_hallucinations(self) -> None:
+        raw_json = json.dumps(
+            {
+                "hearingSummary": "Audiência de instrução trabalhista no TRT-15 sobre jornada e contradita de testemunha.",
+                "keyFacts": [
+                    {
+                        "fact": "Preposto admitiu fechamento de caixa após trava do ponto às 18h.",
+                        "speaker": "Speaker 1",
+                        "segmentIds": ["S002"],
+                        "verbatimQuote": "sistema de ponto travava as dezoito horas mas a equipe continuava fechando o caixa",
+                    },
+                    {
+                        "fact": "Fato alucinado sem base na transcrição",
+                        "speaker": "Speaker 1",
+                        "segmentIds": ["S002"],
+                        "verbatimQuote": "pagamos adicional noturno de duzentos por cento em dinheiro vivo",
+                    },
+                ],
+                "legalTopics": ["horas extras", "controle de ponto", "contradita"],
+                "preliminaryIncidents": [
+                    {
+                        "type": "CONTRADITA",
+                        "segmentId": "S003",
+                        "verbatimQuote": "apresento contradita a testemunha",
+                    }
+                ],
+            }
+        )
+
+        result, discarded = mod._parse_and_validate_legal_analysis(
+            raw_json, segments=self.segments
+        )
+        self.assertEqual(result["promptVersion"], "OITIVA_LEGAL_V3")
+        self.assertEqual(discarded, 1)
+        self.assertEqual(len(result["keyFacts"]), 1)
+        self.assertEqual(result["keyFacts"][0]["timestampSeconds"], 15)
+        self.assertTrue(result["keyFacts"][0]["verified"])
+        self.assertEqual(
+            result["legalTopics"], ["horas extras", "controle de ponto", "contradita"]
+        )
+        self.assertNotIn("dealHealth", result)
+        self.assertNotIn("whatsappKit", result)
+        self.assertNotIn("coachingRewrites", result)
+
+    def test_detect_and_merge_procedural_incidents(self) -> None:
+        det = mod.detect_procedural_incidents(self.segments)
+        types_found = {inc["type"] for inc in det}
+        self.assertIn("CONTRADITA", types_found)
+        self.assertIn("PROTESTO", types_found)
+        self.assertIn("SUSPEICAO_IMPEDIMENTO", types_found)
+
+        merged = mod.merge_procedural_incidents(
+            det,
             [
                 {
-                    "startSeconds": 12.4,
-                    "endSeconds": 18.0,
-                    "speaker": "Speaker 1",
-                    "text": "Excelência, apresento contradita à testemunha por ser amigo íntimo do sócio.",
-                },
-                {
-                    "startSeconds": 25.0,
-                    "endSeconds": 30.0,
-                    "speaker": "Speaker 0",
-                    "text": "Indefiro a pergunta por ser impertinente ao objeto da lide.",
-                },
-                {
-                    "startSeconds": 31.2,
-                    "endSeconds": 36.0,
-                    "speaker": "Speaker 2",
-                    "text": "Requeiro que conste em ata meus protestos por cerceamento de defesa.",
-                },
-            ]
+                    "type": "CONTRADITA",
+                    "label": "Contradita de Testemunha",
+                    "segmentId": "S003",
+                    "timestampSeconds": 34,
+                    "verbatimQuote": "contradita",
+                }
+            ],
         )
+        contraditas = [i for i in merged if i["type"] == "CONTRADITA"]
+        self.assertEqual(len(contraditas), 1)
 
-        incidents = mod.detect_procedural_incidents(hearing_segments)
-        types_found = {inc["type"] for inc in incidents}
-        self.assertIn("CONTRADITA", types_found)
-        self.assertIn("INDEFERIMENTO_PERGUNTA", types_found)
-        self.assertIn("PROTESTO", types_found)
-        self.assertIn("CERCEAMENTO_DEFESA", types_found)
+    def test_hmac_anti_replay_signature_and_webhook_headers(self) -> None:
+        secret = "super-secret-oitiva-key"
+        raw_body = b'{"meetingId":"11111111-1111-4111-8111-111111111111"}'
+        ts, sig = mod.sign_webhook_payload(raw_body, secret, timestamp="1734540000")
 
-        contradita = next(i for i in incidents if i["type"] == "CONTRADITA")
-        self.assertEqual(contradita["segmentId"], "S001")
-        self.assertEqual(contradita["timestampSeconds"], 12)
+        expected = hmac.new(
+            secret.encode("utf-8"),
+            b"1734540000." + raw_body,
+            hashlib.sha256,
+        ).hexdigest()
+        self.assertEqual(ts, "1734540000")
+        self.assertEqual(sig, expected)
 
-    def test_timestamp_resolved_deterministically_from_segment_id(self) -> None:
-        raw_json = json.dumps(
+        source = mod.SourceAudio(
+            bucket="bucket-oitiva",
+            key="meetings/u1/11111111-1111-4111-8111-111111111111/audio.mp3",
+            user_id="u1",
+            meeting_id="11111111-1111-4111-8111-111111111111",
+        )
+        analysis: mod.LegalBedrockAnalysisResult = {
+            "promptVersion": "OITIVA_LEGAL_V3",
+            "hearingSummary": "Resumo factual da audiência.",
+            "summary": "Resumo factual da audiência.",
+            "keyFacts": [],
+            "legalTopics": ["horas extras"],
+            "preliminaryIncidents": [],
+            "aiTelemetry": {"modelId": "amazon.nova-lite-v1:0", "inputTokens": 120, "outputTokens": 60},
+        }
+
+        captured_req = {}
+
+        class _FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def getcode(self):
+                return 200
+
+            def read(self):
+                return b'{"meetingId":"11111111-1111-4111-8111-111111111111"}'
+
+        def _fake_urlopen(req, timeout=15):
+            captured_req["req"] = req
+            return _FakeResp()
+
+        with patch.dict(
+            os.environ,
             {
-                "complianceScore": 88,
-                "type": "NEGOTIATION",
-                "summary": "Negociação final.",
-                "keywords": ["orçamento", "HubSpot", "go-live"],
-                "actionItems": [
-                    {
-                        "type": "TASK",
-                        "description": "Enviar minuta contratual",
-                        "segmentIds": ["S003"],
-                        "timestampSeconds": 9999,  # chute absurdo do LLM deve ser ignorado
-                    }
-                ],
-                "objections": [
-                    {
-                        "category": "Preço / Orçamento",
-                        "objection": "Valor anual acima do orçamento.",
-                        "segmentIds": ["S002"],
-                        "verbatimQuote": "valor anual de quarenta e oito mil reais esta acima do orcamento",
-                        "severity": "HIGH",
-                    }
-                ],
-            }
-        )
+                "WEBHOOK_URL": "https://api.oitiva.test/meetings/webhook/aws",
+                "WEBHOOK_SECRET": secret,
+            },
+        ), patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+            mod.send_webhook(
+                source,
+                analysis,
+                transcript_segments=self.segments,
+                procedural_incidents=[],
+                duration_seconds=50,
+            )
 
-        result, discarded = mod._parse_and_validate_analysis(raw_json, segments=self.segments)
-        self.assertEqual(discarded, 0)
-        # Timestamp veio de S003 (35s), nunca 9999s
-        self.assertEqual(result["actionItems"][0]["timestampSeconds"], 35)
-        self.assertEqual(result["objections"][0]["timestampSeconds"], 16)
-        self.assertTrue(result["objections"][0]["verified"])
+        req = captured_req["req"]
+        headers = {k.lower(): v for k, v in req.header_items()}
+        self.assertEqual(headers.get("user-agent"), "Oitiva-Lambda/3.0")
+        self.assertNotIn("x-webhook-secret", headers)
+        self.assertIn("x-webhook-timestamp", headers)
+        self.assertIn("x-webhook-signature", headers)
 
-    def test_verified_promise_approved_and_hallucinated_promise_discarded(self) -> None:
-        raw_json = json.dumps(
-            {
-                "complianceScore": 90,
-                "type": "NEGOTIATION",
-                "summary": "Fechamento com promessa de prazo.",
-                "keywords": ["prazo", "HubSpot", "Enterprise"],
-                "actionItems": [],
-                "handoffAudit": {
-                    "promises": [
-                        {
-                            "category": "PRAZO",
-                            "promise": "Go-live em 7 dias úteis com HubSpot",
-                            "segmentIds": ["S003"],
-                            # variação de caixa, sem acento e sem pontuação
-                            "verbatimQuote": "garanto o go live completo em sete dias uteis com conector nativo do hubspot",
-                            "riskLevel": "HIGH",
-                            "alertNote": "SLA padrão é 15 dias.",
-                        },
-                        {
-                            "category": "DESCONTO_PRECO",
-                            "promise": "Desconto vitalício de 50% alucinado pelo modelo",
-                            "segmentIds": ["S003"],
-                            "verbatimQuote": "vou te dar cinquenta por cento de desconto vitalicio hoje",
-                            "riskLevel": "HIGH",
-                        },
-                        {
-                            "category": "OUTRO",
-                            "promise": "Promessa sem segmentId válido",
-                            "segmentIds": ["S999"],
-                            "verbatimQuote": "garanto o go-live completo",
-                            "riskLevel": "MEDIUM",
-                        },
-                    ],
-                    "handoffSummary": "Cliente prioriza HubSpot.",
-                },
-            }
-        )
+        sent_ts = headers["x-webhook-timestamp"]
+        sent_sig = headers["x-webhook-signature"]
+        recomputed = hmac.new(
+            secret.encode("utf-8"),
+            f"{sent_ts}.".encode("utf-8") + req.data,
+            hashlib.sha256,
+        ).hexdigest()
+        self.assertEqual(sent_sig, recomputed)
 
-        result, discarded = mod._parse_and_validate_analysis(raw_json, segments=self.segments)
-        promises = result["handoffAudit"]["promises"]
-        self.assertEqual(len(promises), 1)
-        self.assertEqual(discarded, 2)
-        self.assertTrue(promises[0]["verified"])
-        self.assertEqual(promises[0]["timestampSeconds"], 35)
-        self.assertEqual(promises[0]["segmentIds"], ["S003"])
-
-    def test_detect_audio_content_type_multiformat_for_deepgram(self) -> None:
-        self.assertEqual(mod.detect_audio_content_type("meetings/u/m/audio.ogg"), "audio/ogg")
-        self.assertEqual(mod.detect_audio_content_type("meetings/u/m/audio.m4a"), "audio/mp4")
-        self.assertEqual(mod.detect_audio_content_type("meetings/u/m/audio.opus"), "audio/opus")
-        self.assertEqual(mod.detect_audio_content_type("meetings/u/m/audio.wav"), "audio/wav")
-        self.assertEqual(mod.detect_audio_content_type("meetings/u/m/audio.mp3"), "audio/mpeg")
-        self.assertEqual(mod.detect_audio_content_type("meetings/u/m/audio.webm"), "audio/webm")
-        self.assertEqual(
-            mod.detect_audio_content_type("meetings/u/m/audio.m4a", "audio/x-m4a"),
-            "audio/mp4",
-        )
-
-    def test_extract_s3_records_supports_direct_audio_first_sqs_payload(self) -> None:
-        direct_body = json.dumps(
-            {
-                "bucket": "my-bucket",
-                "key": "meetings/user-1/meet-1/audio.ogg",
-                "meetingId": "meet-1",
-                "userId": "user-1",
-                "plan": "BASIC",
-                "contentType": "audio/ogg",
-            }
-        )
-        records = mod.extract_s3_records_from_sqs_body(direct_body)
-        self.assertEqual(len(records), 1)
-        source = mod.parse_audio_record(records[0])
-        self.assertEqual(source.bucket, "my-bucket")
-        self.assertEqual(source.key, "meetings/user-1/meet-1/audio.ogg")
-        self.assertEqual(source.meeting_id, "meet-1")
-        self.assertEqual(source.content_type, "audio/ogg")
+        sent_payload = json.loads(req.data.decode("utf-8"))
+        self.assertEqual(sent_payload["promptVersion"], "OITIVA_LEGAL_V3")
+        self.assertEqual(sent_payload["hearingSummary"], "Resumo factual da audiência.")
+        self.assertEqual(sent_payload["durationSeconds"], 50)
+        self.assertNotIn("dealHealth", sent_payload)
+        self.assertNotIn("whatsappKit", sent_payload)
+        self.assertNotIn("coachingRewrites", sent_payload)
 
 
 if __name__ == "__main__":

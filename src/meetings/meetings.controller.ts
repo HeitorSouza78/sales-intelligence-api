@@ -6,6 +6,8 @@ import {
   Get,
   HttpCode,
   HttpStatus,
+  NotFoundException,
+  Optional,
   Param,
   ParseUUIDPipe,
   Patch,
@@ -54,8 +56,8 @@ const UUID_REGEX =
 export class MeetingsController {
   constructor(
     private readonly meetingsService: MeetingsService,
-    private readonly accountsService: AccountsService,
     private readonly trialDemoSeeder: TrialDemoSeederService,
+    @Optional() private readonly accountsService?: AccountsService,
   ) {}
 
   @Get('sla-overview')
@@ -176,6 +178,9 @@ export class MeetingsController {
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: LinkMeetingAccountDto,
   ) {
+    if (!this.accountsService) {
+      throw new NotFoundException('Rota desativada na plataforma Oitiva.');
+    }
     return this.accountsService.linkMeetingToAccount(
       req.user,
       id,

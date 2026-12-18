@@ -397,9 +397,81 @@ export class AiTelemetryDto {
   stageTimingsMs?: Record<string, number>;
 }
 
+export class LegalKeyFactDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(800)
+  fact: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  speaker?: string;
+
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(10)
+  @IsString({ each: true })
+  segmentIds?: string[];
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(600)
+  verbatimQuote?: string;
+
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  @Max(86400)
+  timestampSeconds?: number;
+
+  @IsOptional()
+  @IsBoolean()
+  verified?: boolean;
+}
+
 export class AwsWebhookDto {
   @IsUUID()
   meetingId: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(60)
+  promptVersion?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(5000)
+  hearingSummary?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(5000)
+  summary?: string;
+
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(20)
+  @ValidateNested({ each: true })
+  @Type(() => LegalKeyFactDto)
+  keyFacts?: LegalKeyFactDto[];
+
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(20)
+  @IsString({ each: true })
+  legalTopics?: string[];
+
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  @Max(86400)
+  durationSeconds?: number;
+
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => AiTelemetryDto)
+  usageMetrics?: AiTelemetryDto;
 
   @IsOptional()
   @IsEnum(MeetingStatus)
@@ -436,9 +508,10 @@ export class AwsWebhookDto {
   @MaxLength(10000)
   notes?: string;
 
+  @IsOptional()
   @IsArray()
   @ArrayMaxSize(200)
-  actionItems: Array<string | ActionItemPayloadDto>;
+  actionItems?: Array<string | ActionItemPayloadDto>;
 
   @IsOptional()
   @IsArray()

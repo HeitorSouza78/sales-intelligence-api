@@ -1394,23 +1394,45 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
   }
 
   async processAwsWebhook(dto: AwsWebhookDto): Promise<{ meetingId: string }> {
-    const resolvedScore = dto.complianceScore ?? dto.score;
+    const isLegalV3 =
+      dto.promptVersion === 'OITIVA_LEGAL_V3' ||
+      Boolean(dto.hearingSummary) ||
+      Boolean(dto.summary);
+    const resolvedScore =
+      dto.complianceScore ?? dto.score ?? (isLegalV3 ? 100 : undefined);
     if (resolvedScore === undefined) {
       throw new BadRequestException(
-        'Either complianceScore or score must be provided',
+        'Either complianceScore, score, or hearingSummary must be provided',
       );
     }
 
+    const effectiveTelemetry = dto.aiTelemetry ?? dto.usageMetrics;
+    if (
+      effectiveTelemetry &&
+      dto.durationSeconds !== undefined &&
+      effectiveTelemetry.deepgramSeconds === undefined
+    ) {
+      effectiveTelemetry.deepgramSeconds = Math.round(dto.durationSeconds);
+    }
+
     this.logger.log(
-      `[AWS Webhook Recebido] meetingId=${dto.meetingId} | status=${dto.status ?? 'COMPLETED'} | score=${resolvedScore} | type=${dto.type ?? 'N/A'} | actionItems=${JSON.stringify(dto.actionItems)}`,
+      `[AWS Webhook Recebido] meetingId=${dto.meetingId} | status=${dto.status ?? 'COMPLETED'} | promptVersion=${dto.promptVersion ?? 'LEGACY'} | segments=${dto.transcriptSegments?.length ?? 0} | keyFacts=${dto.keyFacts?.length ?? 0} | incidents=${dto.proceduralIncidents?.length ?? 0}`,
     );
+
+    const legalSummary = dto.hearingSummary ?? dto.summary;
+    const legalNotesFallback = legalSummary
+      ? dto.legalTopics && dto.legalTopics.length > 0
+        ? `Resumo: ${legalSummary}\n\nPalavras-chave: ${dto.legalTopics.join(', ')}`
+        : `Resumo: ${legalSummary}`
+      : null;
 
     const resolvedNotes =
       dto.notes ??
       dto.complianceNotes ??
+      legalNotesFallback ??
       (dto.type ? `Categoria: ${dto.type}` : null);
 
-    const normalizedActionItems = dto.actionItems
+    const normalizedActionItems = (dto.actionItems ?? [])
       .map((item) => {
         if (typeof item === 'string') {
           return {
@@ -1587,7 +1609,14 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
                           : max,
                       0,
                     );
-                    return Math.max(1, Math.ceil(maxEndSec / 60));
+                    const totalSec = Math.max(
+                      maxEndSec,
+                      typeof dto.durationSeconds === 'number' &&
+                        Number.isFinite(dto.durationSeconds)
+                        ? dto.durationSeconds
+                        : 0,
+                    );
+                    return Math.max(1, Math.ceil(totalSec / 60));
                   })()
                 : null;
 
@@ -1657,10 +1686,32 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
                       dto.whatsappKit as unknown as Prisma.InputJsonValue,
                   }
                 : {}),
-              ...(dto.aiTelemetry !== undefined
+              ...(effectiveTelemetry !== undefined ||
+              dto.promptVersion !== undefined ||
+              dto.keyFacts !== undefined ||
+              dto.legalTopics !== undefined
                 ? {
-                    aiTelemetry:
-                      dto.aiTelemetry as unknown as Prisma.InputJsonValue,
+                    aiTelemetry: {
+                      ...(effectiveTelemetry
+                        ? {
+                            sttProvider: effectiveTelemetry.sttProvider,
+                            modelId: effectiveTelemetry.modelId,
+                            deepgramSeconds: effectiveTelemetry.deepgramSeconds,
+                            inputTokens: effectiveTelemetry.inputTokens,
+                            outputTokens: effectiveTelemetry.outputTokens,
+                            discardedUnverifiedPromisesCount:
+                              effectiveTelemetry.discardedUnverifiedPromisesCount,
+                            stageTimingsMs: effectiveTelemetry.stageTimingsMs,
+                          }
+                        : {}),
+                      ...(dto.promptVersion
+                        ? { promptVersion: dto.promptVersion }
+                        : {}),
+                      ...(dto.keyFacts ? { keyFacts: dto.keyFacts } : {}),
+                      ...(dto.legalTopics
+                        ? { legalTopics: dto.legalTopics }
+                        : {}),
+                    } as unknown as Prisma.InputJsonValue,
                   }
                 : {}),
             },
