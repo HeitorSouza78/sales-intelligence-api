@@ -164,6 +164,9 @@ enum CaseAuditAction {
   PURGE_MEDIA
   DELETE_HEARING
   EXPORT_DOCX
+  LABEL_SPEAKERS
+  EDIT_TRANSCRIPT
+  VERIFY_SEGMENT
 }
 
 enum CrmProvider {
@@ -345,6 +348,10 @@ model Meeting {
   hearingLabel                String?
   mediaPurgedAt               DateTime?
   mediaPurgedReason           String?
+  speakerLabels               Json?
+  transcriptEditsCount        Int           @default(0)
+  humanReviewedSegmentsCount  Int           @default(0)
+  citationReviews             Json?
   createdAt                   DateTime      @default(now())
   updatedAt                   DateTime      @updatedAt
 

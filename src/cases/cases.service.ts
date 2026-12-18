@@ -24,6 +24,8 @@ import type { AuthenticatedUser } from '../auth/jwt-auth.guard.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { CaseAccessService } from './case-access.service.js';
 import { normalizeCnjNumber } from './cnj.util.js';
+import { parseSpeakerLabels } from './speaker-roles.constants.js';
+import { computeSpeakerProgress } from './speaker-samples.util.js';
 import type {
   AddCaseMemberDto,
   CreateLegalCaseDto,
@@ -231,6 +233,9 @@ export class CasesService {
             mediaPurgedReason: true,
             scheduledAt: true,
             createdAt: true,
+            transcriptSegments: true,
+            speakerLabels: true,
+            humanReviewedSegmentsCount: true,
             complianceScore: { select: { score: true } },
           },
         },
@@ -259,7 +264,30 @@ export class CasesService {
       req,
     });
 
-    return legalCase;
+    return {
+      ...legalCase,
+      meetings: legalCase.meetings.map((m) => {
+        const speakerProgress = computeSpeakerProgress(
+          m.transcriptSegments,
+          parseSpeakerLabels(m.speakerLabels),
+        );
+        return {
+          id: m.id,
+          title: m.title,
+          hearingLabel: m.hearingLabel,
+          status: m.status,
+          source: m.source,
+          mediaType: m.mediaType,
+          mediaPurgedAt: m.mediaPurgedAt,
+          mediaPurgedReason: m.mediaPurgedReason,
+          scheduledAt: m.scheduledAt,
+          createdAt: m.createdAt,
+          complianceScore: m.complianceScore,
+          speakerProgress,
+          humanReviewedSegmentsCount: m.humanReviewedSegmentsCount ?? 0,
+        };
+      }),
+    };
   }
 
   async updateCase(

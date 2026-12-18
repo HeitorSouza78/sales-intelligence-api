@@ -49,6 +49,25 @@ import { SemanticMemoryService } from '../briefings/semantic-memory.service.js';
 import { CaseAccessService } from '../cases/case-access.service.js';
 import type { LinkMeetingCaseDto } from '../cases/dto/cases.dto.js';
 import { MediaRetentionWorker } from '../cases/media-retention.worker.js';
+import {
+  deriveEvidentiaryWeight,
+  formatSpeakerChunkPrefix,
+  isValidSpeakerLegalRole,
+  parseSpeakerLabels,
+  type SpeakerLabelsMap,
+} from '../cases/speaker-roles.constants.js';
+import {
+  computeSpeakerProgress,
+  extractSpeakerSamples,
+  type ForensicTranscriptSegment,
+  normalizeTranscriptSegments,
+  type SpeakerSampleSummary,
+} from '../cases/speaker-samples.util.js';
+import type {
+  ReviewCitationDto,
+  UpdateSpeakersDto,
+  UpdateTranscriptSegmentDto,
+} from './dto/hearing-review.dto.js';
 import type { AuthenticatedUser } from '../auth/jwt-auth.guard.js';
 import { toAwsPlanMeta } from '../billing/plan-catalog.js';
 import { QuotaService } from '../billing/quota.service.js';
@@ -157,6 +176,45 @@ export interface FollowUpEmailResponse extends FollowUpEmailStored {
   cached: boolean;
 }
 
+export interface CitationReviewEntry {
+  verified: boolean;
+  reviewedByUserId: string;
+  reviewedByName: string;
+  reviewedAt: string;
+}
+
+export type CitationReviewsMap = Record<string, CitationReviewEntry>;
+
+function parseCitationReviews(raw: unknown): CitationReviewsMap | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null;
+  }
+  const out: CitationReviewsMap = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (
+      !key.trim() ||
+      !value ||
+      typeof value !== 'object' ||
+      Array.isArray(value)
+    ) {
+      continue;
+    }
+    const obj = value as Record<string, unknown>;
+    if (typeof obj.verified !== 'boolean') {
+      continue;
+    }
+    out[key] = {
+      verified: obj.verified,
+      reviewedByUserId:
+        typeof obj.reviewedByUserId === 'string' ? obj.reviewedByUserId : '',
+      reviewedByName:
+        typeof obj.reviewedByName === 'string' ? obj.reviewedByName : '',
+      reviewedAt: typeof obj.reviewedAt === 'string' ? obj.reviewedAt : '',
+    };
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
 export interface MeetingDetailResponse {
   id: string;
   organizationId: string;
@@ -177,9 +235,24 @@ export interface MeetingDetailResponse {
     cnjNumber: string | null;
     area: string;
     court: string;
+    representingSide: string;
     isSecretJustice: boolean;
     mediaRetentionPolicy: MediaRetentionPolicy;
   } | null;
+  caseSummary: {
+    id: string;
+    cnjNumber: string | null;
+    title: string;
+    area: string;
+    court: string;
+    representingSide: string;
+    isSecretJustice: boolean;
+  } | null;
+  speakerLabels: SpeakerLabelsMap | null;
+  speakerSamples: SpeakerSampleSummary[];
+  transcriptEditsCount: number;
+  humanReviewedSegmentsCount: number;
+  citationReviews: CitationReviewsMap | null;
   status: MeetingStatus;
   source: MeetingSource;
   botStatus: BotStatus | null;
@@ -189,7 +262,7 @@ export interface MeetingDetailResponse {
   playbook: MeetingPlaybookSummary | null;
   scorecardResults: ScorecardCriterionResultDto[] | null;
   followUpEmail: FollowUpEmailStored | null;
-  transcriptSegments: TranscriptSegmentDto[] | null;
+  transcriptSegments: ForensicTranscriptSegment[] | null;
   objections: ObjectionItemDto[] | null;
   talkMetrics: TalkMetricsDto | null;
   dealHealth: DealHealthDto | null;
@@ -768,6 +841,7 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
             cnjNumber: true,
             area: true,
             court: true,
+            representingSide: true,
             isSecretJustice: true,
             mediaRetentionPolicy: true,
           },
@@ -818,6 +892,16 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
       }
     }
 
+    const normalizedSegments = normalizeTranscriptSegments(
+      meeting.transcriptSegments,
+    );
+    const parsedSpeakerLabels = parseSpeakerLabels(meeting.speakerLabels);
+    const speakerSamples = extractSpeakerSamples(
+      normalizedSegments,
+      parsedSpeakerLabels,
+    );
+    const parsedCitationReviews = parseCitationReviews(meeting.citationReviews);
+
     return {
       id: meeting.id,
       organizationId: meeting.organizationId,
@@ -833,6 +917,22 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
       caseId: meeting.caseId ?? null,
       hearingLabel: meeting.hearingLabel ?? null,
       legalCase: meeting.legalCase ?? null,
+      caseSummary: meeting.legalCase
+        ? {
+            id: meeting.legalCase.id,
+            cnjNumber: meeting.legalCase.cnjNumber,
+            title: meeting.legalCase.title,
+            area: meeting.legalCase.area,
+            court: meeting.legalCase.court,
+            representingSide: meeting.legalCase.representingSide,
+            isSecretJustice: meeting.legalCase.isSecretJustice,
+          }
+        : null,
+      speakerLabels: parsedSpeakerLabels,
+      speakerSamples,
+      transcriptEditsCount: meeting.transcriptEditsCount ?? 0,
+      humanReviewedSegmentsCount: meeting.humanReviewedSegmentsCount ?? 0,
+      citationReviews: parsedCitationReviews,
       status: meeting.status,
       source: meeting.source ?? MeetingSource.MANUAL_UPLOAD,
       botStatus: meeting.botStatus ?? null,
@@ -848,7 +948,7 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
         : null,
       scorecardResults: parseScorecardResults(meeting.scorecardResults),
       followUpEmail: parseFollowUpEmail(meeting.followUpEmail),
-      transcriptSegments: parseTranscriptSegments(meeting.transcriptSegments),
+      transcriptSegments: normalizedSegments,
       objections: parseObjections(meeting.objections),
       talkMetrics: parseTalkMetrics(meeting.talkMetrics),
       dealHealth: parseDealHealth(meeting.dealHealth),
@@ -2208,6 +2308,395 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
             })),
           }
         : {}),
+    };
+  }
+
+  private async assertCanAccessMeetingForReview(
+    meetingId: string,
+    actor: AuthenticatedUser,
+  ) {
+    const meeting = await this.prisma.meeting.findFirst({
+      where: { id: meetingId, organizationId: actor.organizationId },
+      select: {
+        id: true,
+        organizationId: true,
+        userId: true,
+        caseId: true,
+        transcriptSegments: true,
+        speakerLabels: true,
+        citationReviews: true,
+        legalCase: {
+          select: {
+            area: true,
+          },
+        },
+      },
+    });
+
+    if (!meeting) {
+      throw new NotFoundException(`Meeting ${meetingId} not found`);
+    }
+
+    if (meeting.caseId && this.caseAccess) {
+      await this.caseAccess.assertCanReadCase(actor, meeting.caseId);
+    } else if (actor.role !== UserRole.MANAGER && meeting.userId !== actor.id) {
+      throw new ForbiddenException(
+        'Você só tem permissão para revisar as próprias audiências.',
+      );
+    }
+
+    return meeting;
+  }
+
+  async updateSpeakers(
+    meetingId: string,
+    actor: AuthenticatedUser,
+    dto: UpdateSpeakersDto,
+    req?: Request,
+  ) {
+    const meeting = await this.assertCanAccessMeetingForReview(
+      meetingId,
+      actor,
+    );
+
+    if (!dto.speakers || typeof dto.speakers !== 'object') {
+      throw new BadRequestException('Informe o mapa de depoentes (speakers).');
+    }
+
+    const sanitized: SpeakerLabelsMap = {};
+    for (const [rawKey, entry] of Object.entries(dto.speakers)) {
+      const speakerKey = rawKey.trim();
+      if (!speakerKey || !entry || typeof entry !== 'object') {
+        continue;
+      }
+      if (!isValidSpeakerLegalRole(entry.role)) {
+        throw new BadRequestException(
+          `Papel jurídico inválido para "${speakerKey}": ${String(entry.role)}.`,
+        );
+      }
+      const name =
+        typeof entry.name === 'string' && entry.name.trim()
+          ? entry.name.trim().slice(0, 120)
+          : undefined;
+      const notes =
+        typeof entry.notes === 'string' && entry.notes.trim()
+          ? entry.notes.trim().slice(0, 240)
+          : undefined;
+      sanitized[speakerKey] = {
+        ...(name ? { name } : {}),
+        role: entry.role,
+        // Peso probatório derivado exclusivamente no servidor
+        evidentiaryWeight: deriveEvidentiaryWeight(entry.role),
+        ...(notes ? { notes } : {}),
+      };
+    }
+
+    await this.prisma.meeting.update({
+      where: { id: meeting.id },
+      data: {
+        speakerLabels:
+          Object.keys(sanitized).length > 0
+            ? (sanitized as unknown as Prisma.InputJsonValue)
+            : Prisma.JsonNull,
+      },
+    });
+
+    // Sincroniza prefixos de falante em meeting_transcript_chunks (sem reexecutar transcrição/embeddings)
+    try {
+      const chunks = await this.prisma.meetingTranscriptChunk.findMany({
+        where: {
+          meetingId: meeting.id,
+          organizationId: actor.organizationId,
+        },
+        select: { id: true, content: true },
+      });
+
+      if (chunks.length > 0) {
+        for (const chunk of chunks) {
+          let nextContent = chunk.content;
+          for (const [speakerKey, labelEntry] of Object.entries(sanitized)) {
+            const replacement = formatSpeakerChunkPrefix(
+              labelEntry,
+              meeting.legalCase?.area,
+            );
+            nextContent = nextContent.replaceAll(
+              `[${speakerKey}]`,
+              replacement,
+            );
+          }
+          if (nextContent !== chunk.content) {
+            await this.prisma.meetingTranscriptChunk.update({
+              where: { id: chunk.id },
+              data: { content: nextContent },
+            });
+          }
+        }
+      }
+    } catch (error) {
+      this.logger.warn(
+        `[SpeakerSync] Não foi possível sincronizar chunks para meetingId=${meeting.id}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+
+    if (meeting.caseId && this.caseAccess) {
+      await this.caseAccess
+        .recordAudit({
+          organizationId: actor.organizationId,
+          caseId: meeting.caseId,
+          userId: actor.id,
+          action: CaseAuditAction.LABEL_SPEAKERS,
+          resourceType: 'HEARING',
+          resourceId: meeting.id,
+          req,
+          metadata: {
+            labeledCount: Object.keys(sanitized).length,
+          },
+        })
+        .catch(() => undefined);
+    }
+
+    const speakerSamples = extractSpeakerSamples(
+      meeting.transcriptSegments,
+      sanitized,
+    );
+    const speakerProgress = computeSpeakerProgress(
+      meeting.transcriptSegments,
+      sanitized,
+    );
+
+    return {
+      meetingId: meeting.id,
+      speakerLabels: Object.keys(sanitized).length > 0 ? sanitized : null,
+      speakerSamples,
+      speakerProgress,
+    };
+  }
+
+  async updateTranscriptSegment(
+    meetingId: string,
+    segmentId: string,
+    actor: AuthenticatedUser,
+    dto: UpdateTranscriptSegmentDto,
+    req?: Request,
+  ) {
+    const meeting = await this.assertCanAccessMeetingForReview(
+      meetingId,
+      actor,
+    );
+
+    const segments = normalizeTranscriptSegments(meeting.transcriptSegments);
+    if (!segments || segments.length === 0) {
+      throw new NotFoundException(
+        'Esta audiência não possui segmentos de transcrição.',
+      );
+    }
+
+    const index = segments.findIndex((seg) => seg.id === segmentId);
+    if (index < 0) {
+      throw new NotFoundException(`Segmento "${segmentId}" não encontrado.`);
+    }
+
+    const current = { ...segments[index] };
+    const nowIso = new Date().toISOString();
+    const reviewerUser = await this.prisma.user.findUnique({
+      where: { id: actor.id },
+      select: { name: true, email: true },
+    });
+    const actorName =
+      reviewerUser?.name?.trim() || reviewerUser?.email || 'Usuário';
+
+    let editedFlag = false;
+    let verifiedFlag = false;
+
+    if (dto.restoreOriginal === true) {
+      if (current.originalText) {
+        current.text = current.originalText;
+      }
+      delete current.originalText;
+      delete current.editedByUserId;
+      delete current.editedByName;
+      delete current.editedAt;
+      if (dto.markReviewed !== true) {
+        delete current.humanReviewed;
+        delete current.reviewedByUserId;
+        delete current.reviewedByName;
+        delete current.reviewedAt;
+      }
+      editedFlag = true;
+    } else if (typeof dto.text === 'string') {
+      const nextText = dto.text.trim();
+      if (!nextText) {
+        throw new BadRequestException(
+          'O texto do segmento não pode ficar vazio.',
+        );
+      }
+      if (nextText !== current.text) {
+        if (!current.originalText) {
+          current.originalText = current.text;
+        }
+        current.text = nextText;
+        current.editedByUserId = actor.id;
+        current.editedByName = actorName;
+        current.editedAt = nowIso;
+        editedFlag = true;
+
+        // Se o segmento foi editado e não veio markReviewed: true, exige re-conferência
+        if (dto.markReviewed !== true) {
+          delete current.humanReviewed;
+          delete current.reviewedByUserId;
+          delete current.reviewedByName;
+          delete current.reviewedAt;
+        }
+      }
+    }
+
+    if (typeof dto.markReviewed === 'boolean') {
+      verifiedFlag = true;
+      if (dto.markReviewed) {
+        current.humanReviewed = true;
+        current.reviewedByUserId = actor.id;
+        current.reviewedByName = actorName;
+        current.reviewedAt = nowIso;
+      } else {
+        delete current.humanReviewed;
+        delete current.reviewedByUserId;
+        delete current.reviewedByName;
+        delete current.reviewedAt;
+      }
+    }
+
+    segments[index] = current;
+
+    const transcriptEditsCount = segments.filter(
+      (seg) => Boolean(seg.originalText && seg.originalText !== seg.text),
+    ).length;
+    const humanReviewedSegmentsCount = segments.filter(
+      (seg) => seg.humanReviewed === true,
+    ).length;
+
+    await this.prisma.meeting.update({
+      where: { id: meeting.id },
+      data: {
+        transcriptSegments: segments as unknown as Prisma.InputJsonValue,
+        transcriptEditsCount,
+        humanReviewedSegmentsCount,
+      },
+    });
+
+    if (meeting.caseId && this.caseAccess) {
+      if (editedFlag) {
+        await this.caseAccess
+          .recordAudit({
+            organizationId: actor.organizationId,
+            caseId: meeting.caseId,
+            userId: actor.id,
+            action: CaseAuditAction.EDIT_TRANSCRIPT,
+            resourceType: 'HEARING',
+            resourceId: meeting.id,
+            req,
+            metadata: {
+              segmentId,
+              restored: dto.restoreOriginal === true,
+              markReviewed: dto.markReviewed === true,
+            },
+          })
+          .catch(() => undefined);
+      }
+      if (verifiedFlag) {
+        await this.caseAccess
+          .recordAudit({
+            organizationId: actor.organizationId,
+            caseId: meeting.caseId,
+            userId: actor.id,
+            action: CaseAuditAction.VERIFY_SEGMENT,
+            resourceType: 'HEARING',
+            resourceId: meeting.id,
+            req,
+            metadata: {
+              segmentId,
+              verified: dto.markReviewed === true,
+            },
+          })
+          .catch(() => undefined);
+      }
+    }
+
+    return {
+      meetingId: meeting.id,
+      segment: current,
+      transcriptEditsCount,
+      humanReviewedSegmentsCount,
+    };
+  }
+
+  async reviewCitation(
+    meetingId: string,
+    actor: AuthenticatedUser,
+    dto: ReviewCitationDto,
+    req?: Request,
+  ) {
+    const meeting = await this.assertCanAccessMeetingForReview(
+      meetingId,
+      actor,
+    );
+
+    const citationKey = dto.citationKey.trim();
+    if (!citationKey) {
+      throw new BadRequestException('Informe citationKey.');
+    }
+
+    const reviewerUser = await this.prisma.user.findUnique({
+      where: { id: actor.id },
+      select: { name: true, email: true },
+    });
+    const actorName =
+      reviewerUser?.name?.trim() || reviewerUser?.email || 'Usuário';
+    const nowIso = new Date().toISOString();
+
+    const currentMap: CitationReviewsMap =
+      parseCitationReviews(meeting.citationReviews) ?? {};
+
+    const entry: CitationReviewEntry = {
+      verified: dto.verified,
+      reviewedByUserId: actor.id,
+      reviewedByName: actorName,
+      reviewedAt: nowIso,
+    };
+
+    currentMap[citationKey] = entry;
+
+    await this.prisma.meeting.update({
+      where: { id: meeting.id },
+      data: {
+        citationReviews: currentMap as unknown as Prisma.InputJsonValue,
+      },
+    });
+
+    if (meeting.caseId && this.caseAccess) {
+      await this.caseAccess
+        .recordAudit({
+          organizationId: actor.organizationId,
+          caseId: meeting.caseId,
+          userId: actor.id,
+          action: CaseAuditAction.VERIFY_SEGMENT,
+          resourceType: 'HEARING',
+          resourceId: meeting.id,
+          req,
+          metadata: {
+            citationKey,
+            verified: dto.verified,
+          },
+        })
+        .catch(() => undefined);
+    }
+
+    return {
+      meetingId: meeting.id,
+      citationKey,
+      review: entry,
+      citationReviews: currentMap,
     };
   }
 

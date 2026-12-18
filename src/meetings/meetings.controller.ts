@@ -34,6 +34,11 @@ import {
 } from './dto/create-upload-url.dto.js';
 import { GenerateFollowUpEmailDto } from './dto/follow-up-email.dto.js';
 import {
+  ReviewCitationDto,
+  UpdateSpeakersDto,
+  UpdateTranscriptSegmentDto,
+} from './dto/hearing-review.dto.js';
+import {
   type FollowUpEmailResponse,
   type MeetingDetailResponse,
   MeetingsService,
@@ -125,6 +130,43 @@ export class MeetingsController {
     @Body() dto: LinkMeetingCaseDto,
   ) {
     return this.meetingsService.linkMeetingToCase(id, req.user, dto, req);
+  }
+
+  @Patch(':id/speakers')
+  @UseGuards(JwtAuthGuard)
+  updateSpeakers(
+    @Req() req: AuthenticatedRequest,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: UpdateSpeakersDto,
+  ) {
+    return this.meetingsService.updateSpeakers(id, req.user, dto, req);
+  }
+
+  @Patch(':id/segments/:segmentId')
+  @UseGuards(JwtAuthGuard)
+  updateTranscriptSegment(
+    @Req() req: AuthenticatedRequest,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Param('segmentId') segmentId: string,
+    @Body() dto: UpdateTranscriptSegmentDto,
+  ) {
+    return this.meetingsService.updateTranscriptSegment(
+      id,
+      segmentId,
+      req.user,
+      dto,
+      req,
+    );
+  }
+
+  @Patch(':id/citations/review')
+  @UseGuards(JwtAuthGuard)
+  reviewCitation(
+    @Req() req: AuthenticatedRequest,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: ReviewCitationDto,
+  ) {
+    return this.meetingsService.reviewCitation(id, req.user, dto, req);
   }
 
   @Patch(':id/account')
