@@ -211,6 +211,7 @@ export class CasesController {
   }
 
   @Post(':id/analyses')
+  @HttpCode(HttpStatus.ACCEPTED)
   runAnalysis(
     @Req() req: AuthedReq,
     @Param('id', ParseUUIDPipe) id: string,

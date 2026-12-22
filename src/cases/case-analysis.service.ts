@@ -4,6 +4,8 @@ import {
 } from '@aws-sdk/client-bedrock-runtime';
 import {
   BadRequestException,
+  forwardRef,
+  Inject,
   Injectable,
   Logger,
   NotFoundException,
@@ -14,19 +16,24 @@ import {
   CaseAnalysisStatus,
   CaseAuditAction,
   CaseDocumentStatus,
+  CaseDocumentType,
   LegalArea,
   MeetingStatus,
+  Plan,
   Prisma,
   UsageEventType,
 } from '@prisma/client';
 import type { Request } from 'express';
 import type { AuthenticatedUser } from '../auth/jwt-auth.guard.js';
+import { normalizePlanCode } from '../billing/plan-catalog.js';
 import { PlanLimitException } from '../billing/plan-limit.exception.js';
 import { QuotaService } from '../billing/quota.service.js';
 import { UsageLedgerService } from '../billing/usage-ledger.service.js';
+import { MeetingsGateway } from '../meetings/meetings.gateway.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { CaseAccessService } from './case-access.service.js';
 import {
+  normalizeLegalText,
   scanProceduralIncidents,
   verifyAndNormalizeCrossAnalysis,
   type VerifiedCaseAnalysisResult,
@@ -58,14 +65,59 @@ export interface FindingReviewEntry {
 export type FindingReviewsMap = Record<string, FindingReviewEntry>;
 
 const DEFAULT_BEDROCK_MODEL_BASIC = 'amazon.nova-lite-v1:0';
-const MAX_TRANSCRIPT_CHARS_IN_PROMPT = 36_000;
-const MAX_DOCS_CHARS_IN_PROMPT = 16_000;
+const DIRECT_TRANSCRIPT_CHAR_LIMIT = 28_000;
+const MAX_MAP_BLOCK_CHARS = 22_000;
+const MAP_BLOCK_OVERLAP_SEGMENTS = 2;
+const MAP_CONCURRENCY = 2;
+const MAX_RAG_CHUNKS = 30;
+const ORPHAN_RUNNING_TIMEOUT_MS = 10 * 60 * 1000; // 10 minutos
+
+interface MeetingForAnalysis {
+  id: string;
+  title: string;
+  hearingLabel: string | null;
+  transcriptSegments: unknown;
+  speakerLabels: unknown;
+}
+
+interface DocumentForAnalysis {
+  id: string;
+  docType: string;
+  title: string;
+  pageCount: number | null;
+  extractedText: string | null;
+  structuredClaims: unknown;
+}
+
+interface FormattedTranscriptBlock {
+  blockIndex: number;
+  meetingAlias: string;
+  meetingId: string;
+  hearingLabel: string;
+  text: string;
+}
+
+interface RagContextResult {
+  text: string;
+  chunksUsed: number;
+  mode: 'PGVECTOR' | 'LEXICAL_FALLBACK';
+}
+
+const DOC_TYPE_PRIORITY: Record<string, number> = {
+  [CaseDocumentType.DECISAO_SANEAMENTO]: 4,
+  [CaseDocumentType.CONTESTACAO]: 3,
+  [CaseDocumentType.PETICAO_INICIAL]: 3,
+  [CaseDocumentType.REPLICA]: 2,
+  [CaseDocumentType.ATA_AUDIENCIA]: 1,
+  [CaseDocumentType.OUTRO]: 1,
+};
 
 @Injectable()
 export class CaseAnalysisService {
   private readonly logger = new Logger(CaseAnalysisService.name);
   private readonly bedrock: BedrockRuntimeClient;
-  private readonly modelId: string;
+  private readonly modelBasicId: string;
+  private readonly modelEnterpriseId: string;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -75,6 +127,9 @@ export class CaseAnalysisService {
     @Optional() private readonly quotaService?: QuotaService,
     @Optional() private readonly usageLedger?: UsageLedgerService,
     @Optional() bedrockClient?: BedrockRuntimeClient,
+    @Optional()
+    @Inject(forwardRef(() => MeetingsGateway))
+    private readonly meetingsGateway?: MeetingsGateway,
   ) {
     const region =
       config.get<string>('BEDROCK_REGION') ||
@@ -93,10 +148,14 @@ export class CaseAnalysisService {
           ? { credentials: { accessKeyId, secretAccessKey } }
           : {}),
       });
-    this.modelId =
+    this.modelBasicId =
       config.get<string>('BEDROCK_MODEL_BASIC') ||
       process.env.BEDROCK_MODEL_BASIC ||
       DEFAULT_BEDROCK_MODEL_BASIC;
+    this.modelEnterpriseId =
+      config.get<string>('BEDROCK_MODEL_ENTERPRISE') ||
+      process.env.BEDROCK_MODEL_ENTERPRISE ||
+      this.modelBasicId;
   }
 
   listTheses(area?: LegalArea): LegalThesisTemplate[] {
@@ -130,36 +189,97 @@ export class CaseAnalysisService {
   async getLatestAnalysis(actor: AuthenticatedUser, caseId: string) {
     await this.caseAccess.assertCanReadCase(actor, caseId);
 
-    return this.prisma.caseAnalysis.findFirst({
+    const latest = await this.prisma.caseAnalysis.findFirst({
       where: { caseId, organizationId: actor.organizationId },
       orderBy: { createdAt: 'desc' },
     });
+    if (!latest) return null;
+
+    if (latest.status !== CaseAnalysisStatus.COMPLETED) {
+      const latestCompleted = await this.prisma.caseAnalysis.findFirst({
+        where: {
+          caseId,
+          organizationId: actor.organizationId,
+          status: CaseAnalysisStatus.COMPLETED,
+        },
+        orderBy: { createdAt: 'desc' },
+      });
+      if (latestCompleted) {
+        return {
+          ...latest,
+          latestCompleted,
+        };
+      }
+    }
+
+    return latest;
   }
 
+  private async resolveModelForOrganization(organizationId: string): Promise<{
+    modelId: string;
+    modelTier: 'ENTERPRISE' | 'STANDARD';
+    plan: Plan;
+    processingPaused: boolean;
+    processingPausedReason: string | null;
+  }> {
+    if (this.quotaService) {
+      const usage = await this.quotaService.getOrganizationUsage(organizationId);
+      const isEnterprise = usage.plan === Plan.SCALE;
+      return {
+        modelId: isEnterprise ? this.modelEnterpriseId : this.modelBasicId,
+        modelTier: isEnterprise ? 'ENTERPRISE' : 'STANDARD',
+        plan: usage.plan,
+        processingPaused: usage.processingPaused,
+        processingPausedReason: usage.processingPausedReason,
+      };
+    }
+
+    const org = await this.prisma.organization.findUnique({
+      where: { id: organizationId },
+      select: {
+        plan: true,
+        processingPaused: true,
+        processingPausedReason: true,
+      },
+    });
+    const plan = org?.plan ?? Plan.TRIAL;
+    const isEnterprise = plan === Plan.SCALE;
+    return {
+      modelId: isEnterprise ? this.modelEnterpriseId : this.modelBasicId,
+      modelTier: isEnterprise ? 'ENTERPRISE' : 'STANDARD',
+      plan,
+      processingPaused: org?.processingPaused ?? false,
+      processingPausedReason: org?.processingPausedReason ?? null,
+    };
+  }
+
+  /**
+   * Inicia a análise cruzada de forma assíncrona (HTTP 202 Accepted).
+   * Em testes unitários, pode-se passar `{ runSynchronously: true }` para execução determinística.
+   */
   async runAnalysis(
     actor: AuthenticatedUser,
     caseId: string,
     dto: RunCaseAnalysisDto,
     req?: Request,
+    options?: { runSynchronously?: boolean },
   ) {
     const { legalCase } = await this.caseAccess.assertCanReadCase(
       actor,
       caseId,
     );
 
-    if (this.quotaService) {
-      const usage = await this.quotaService.getOrganizationUsage(
-        actor.organizationId,
-      );
-      if (usage.processingPaused) {
-        throw new PlanLimitException({
-          code: 'QUOTA_EXCEEDED',
-          message:
-            usage.processingPausedReason ||
-            'Processamento de IA temporariamente pausado pelo teto mensal de custos da organização.',
-          currentPlan: usage.plan,
-        });
-      }
+    const orgModel = await this.resolveModelForOrganization(
+      actor.organizationId,
+    );
+    if (orgModel.processingPaused) {
+      throw new PlanLimitException({
+        code: 'QUOTA_EXCEEDED',
+        message:
+          orgModel.processingPausedReason ||
+          'Processamento de IA temporariamente pausado pelo teto mensal de custos da organização.',
+        currentPlan: normalizePlanCode(orgModel.plan),
+      });
     }
 
     const fullCase = await this.prisma.legalCase.findFirst({
@@ -205,6 +325,48 @@ export class CaseAnalysisService {
       );
     }
 
+    const selectedTheses = resolveSelectedTheses(dto.thesisKeys ?? []);
+    const customPoints = dto.customPoints?.trim() || null;
+
+    if (selectedTheses.length === 0 && !customPoints) {
+      throw new BadRequestException(
+        'Selecione ao menos uma tese jurídica ou informe pontos controvertidos para guiar a análise.',
+      );
+    }
+
+    // Proteção contra duplicidade concorrente e limpeza de jobs RUNNING órfãos (> 10 min)
+    const activeRunning = await this.prisma.caseAnalysis.findFirst({
+      where: {
+        caseId,
+        organizationId: actor.organizationId,
+        status: CaseAnalysisStatus.RUNNING,
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    if (activeRunning) {
+      const ageMs = Date.now() - activeRunning.createdAt.getTime();
+      if (ageMs < ORPHAN_RUNNING_TIMEOUT_MS) {
+        return {
+          id: activeRunning.id,
+          caseId: activeRunning.caseId,
+          status: activeRunning.status,
+          modelId: activeRunning.modelId,
+          createdAt: activeRunning.createdAt,
+          alreadyRunning: true,
+        };
+      }
+
+      await this.prisma.caseAnalysis.update({
+        where: { id: activeRunning.id },
+        data: {
+          status: CaseAnalysisStatus.FAILED,
+          errorMessage:
+            'Análise interrompida por reinicialização do servidor. Execute novamente.',
+        },
+      });
+    }
+
     const documents = await this.prisma.caseDocument.findMany({
       where: {
         organizationId: actor.organizationId,
@@ -222,22 +384,13 @@ export class CaseAnalysisService {
       },
     });
 
-    const selectedTheses = resolveSelectedTheses(dto.thesisKeys ?? []);
-    const customPoints = dto.customPoints?.trim() || null;
-
-    if (selectedTheses.length === 0 && !customPoints) {
-      throw new BadRequestException(
-        'Selecione ao menos uma tese jurídica ou informe pontos controvertidos para guiar a análise.',
-      );
-    }
-
     const analysisRecord = await this.prisma.caseAnalysis.create({
       data: {
         organizationId: actor.organizationId,
         caseId,
         createdByUserId: actor.id,
         status: CaseAnalysisStatus.RUNNING,
-        modelId: this.modelId,
+        modelId: orgModel.modelId,
         selectedTheses: selectedTheses.map((t) => ({
           key: t.key,
           title: t.title,
@@ -248,73 +401,204 @@ export class CaseAnalysisService {
       },
     });
 
-    const startedAt = Date.now();
-    const meetingAliasToId = new Map<string, string>();
-    const promptText = await this.buildCrossAnalysisPrompt({
-      organizationId: actor.organizationId,
-      legalCase: fullCase,
+    const jobParams = {
+      actor,
+      legalCaseId: legalCase.id,
+      fullCase,
+      analysisRecordId: analysisRecord.id,
+      modelId: orgModel.modelId,
+      modelTier: orgModel.modelTier,
       meetings: meetingsWithTranscript,
       documents,
       selectedTheses,
       customPoints,
-      meetingAliasToId,
+      req,
+    };
+
+    if (options?.runSynchronously) {
+      return this.executeAnalysisJob(jobParams);
+    }
+
+    // Disparo assíncrono blindado: nunca deixa unhandled rejection
+    void this.executeAnalysisJob(jobParams).catch((err: unknown) => {
+      this.logger.warn(
+        `[CaseAnalysis] Erro inesperado no worker background caseId=${caseId}: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
     });
 
-    try {
-      const response = await this.bedrock.send(
-        new ConverseCommand({
-          modelId: this.modelId,
-          system: [
-            {
-              text:
-                'Você é um auditor jurídico forense especialista em Direito Brasileiro (CLT/CPC). ' +
-                'Responda EXCLUSIVAMENTE em JSON estrito válido (sem markdown, sem comentários). ' +
-                'REGRA ABSOLUTA ANTI-ALUCINAÇÃO: toda citação de áudio (verbatimQuote) DEVE ser copiada literalmente dos segmentos fornecidos, ' +
-                'usando exatamente o meetingId e os segmentIds reais fornecidos no contexto. Nunca invente falas, páginas ou fatos.',
-            },
-          ],
-          messages: [
-            {
-              role: 'user',
-              content: [{ text: promptText }],
-            },
-          ],
-          inferenceConfig: {
-            maxTokens: 4000,
-            temperature: 0.1,
-          },
-        }),
-      );
+    return {
+      id: analysisRecord.id,
+      caseId: analysisRecord.caseId,
+      status: analysisRecord.status,
+      modelId: analysisRecord.modelId,
+      createdAt: analysisRecord.createdAt,
+    };
+  }
 
-      const rawOutputText =
-        response.output?.message?.content
-          ?.map((block) => ('text' in block && block.text ? block.text : ''))
-          .join('\n')
-          .trim() ?? '';
+  /**
+   * Executa o pipeline completo (RAG pgvector + Map-Reduce ou chamada direta + Verificador V2 + WebSocket).
+   */
+  async executeAnalysisJob(params: {
+    actor: AuthenticatedUser;
+    legalCaseId: string;
+    fullCase: {
+      id: string;
+      title: string;
+      cnjNumber: string | null;
+      area: LegalArea;
+      court: string;
+      representingSide: string;
+    };
+    analysisRecordId: string;
+    modelId: string;
+    modelTier: 'ENTERPRISE' | 'STANDARD';
+    meetings: MeetingForAnalysis[];
+    documents: DocumentForAnalysis[];
+    selectedTheses: LegalThesisTemplate[];
+    customPoints: string | null;
+    req?: Request;
+  }) {
+    const {
+      actor,
+      legalCaseId,
+      fullCase,
+      analysisRecordId,
+      modelId,
+      modelTier,
+      meetings,
+      documents,
+      selectedTheses,
+      customPoints,
+      req,
+    } = params;
+
+    const startedAt = Date.now();
+    const meetingAliasToId = new Map<string, string>();
+    let totalInputTokens = 0;
+    let totalOutputTokens = 0;
+
+    try {
+      const ragContext = await this.buildRagDocumentContext({
+        organizationId: actor.organizationId,
+        caseId: fullCase.id,
+        documents,
+        selectedTheses,
+        customPoints,
+      });
+
+      const { fullText, totalChars, blocks } =
+        this.buildTranscriptBlocksAndFullText({
+          meetings,
+          area: fullCase.area,
+          meetingAliasToId,
+        });
+
+      const useMapReduce = totalChars > DIRECT_TRANSCRIPT_CHAR_LIMIT;
+      let rawOutputText = '';
+
+      if (!useMapReduce) {
+        const promptText = this.assembleFinalPrompt({
+          legalCase: fullCase,
+          selectedTheses,
+          customPoints,
+          ragContextText: ragContext.text,
+          transcriptSectionTitle: '=== AUDIÊNCIAS TRANSCRITAS (100% INTEGRAL) ===',
+          transcriptBody: fullText,
+        });
+
+        const res = await this.invokeBedrock(modelId, promptText, 4000);
+        rawOutputText = res.text;
+        totalInputTokens += res.inputTokens;
+        totalOutputTokens += res.outputTokens;
+      } else {
+        // Fase MAP: extrai fatos ancorados de 100% dos blocos (concorrência = 2)
+        const mapOutputs: string[] = [];
+        for (let i = 0; i < blocks.length; i += MAP_CONCURRENCY) {
+          // Respeita Kill-Switch entre lotes do Map-Reduce
+          const freshCheck = await this.resolveModelForOrganization(
+            actor.organizationId,
+          );
+          if (freshCheck.processingPaused) {
+            throw new Error(
+              freshCheck.processingPausedReason ||
+                'Processamento pausado pelo Kill-Switch durante a análise.',
+            );
+          }
+
+          const batch = blocks.slice(i, i + MAP_CONCURRENCY);
+          const batchResults = await Promise.all(
+            batch.map(async (block) => {
+              const mapPrompt = this.buildMapBlockPrompt({
+                legalCase: fullCase,
+                selectedTheses,
+                customPoints,
+                block,
+              });
+              const res = await this.invokeBedrock(
+                this.modelBasicId,
+                mapPrompt,
+                2200,
+              );
+              totalInputTokens += res.inputTokens;
+              totalOutputTokens += res.outputTokens;
+              return `BLOCO ${block.blockIndex + 1}/${blocks.length} (${block.meetingAlias} · ${block.hearingLabel}):\n${res.text}`;
+            }),
+          );
+          mapOutputs.push(...batchResults);
+        }
+
+        // Fase REDUCE / CONSOLIDAÇÃO usando o modelo do plano (Enterprise no Banca)
+        const reducePrompt = this.assembleFinalPrompt({
+          legalCase: fullCase,
+          selectedTheses,
+          customPoints,
+          ragContextText: ragContext.text,
+          transcriptSectionTitle:
+            '=== FATOS EXTRAÍDOS DE 100% DOS BLOCOS DAS AUDIÊNCIAS (MAP-REDUCE) ===',
+          transcriptBody: mapOutputs.join('\n\n---\n\n'),
+        });
+
+        const reduceRes = await this.invokeBedrock(modelId, reducePrompt, 4000);
+        rawOutputText = reduceRes.text;
+        totalInputTokens += reduceRes.inputTokens;
+        totalOutputTokens += reduceRes.outputTokens;
+      }
 
       const parsedJson = this.parseStrictJsonObject(rawOutputText);
       const verifiedResult: VerifiedCaseAnalysisResult =
         verifyAndNormalizeCrossAnalysis({
           rawModelOutput: parsedJson,
-          meetings: meetingsWithTranscript,
+          meetings,
           documents,
           selectedTheses,
           meetingAliasToId,
         });
 
+      verifiedResult.stats = {
+        ...verifiedResult.stats,
+        totalTranscriptChars: totalChars,
+        transcriptCoveragePct: 100,
+        mapBlocksProcessed: useMapReduce ? blocks.length : 1,
+        usedMapReduce: useMapReduce,
+        ragChunksUsed: ragContext.chunksUsed,
+        ragMode: ragContext.mode,
+        modelTier,
+      };
+
       const durationMs = Date.now() - startedAt;
-      const inputTokens = response.usage?.inputTokens ?? 0;
-      const outputTokens = response.usage?.outputTokens ?? 0;
 
       const completed = await this.prisma.caseAnalysis.update({
-        where: { id: analysisRecord.id },
+        where: { id: analysisRecordId },
         data: {
           status: CaseAnalysisStatus.COMPLETED,
+          modelId,
           result: verifiedResult as unknown as Prisma.InputJsonValue,
           discardedUnanchoredCount:
             verifiedResult.stats.discardedUnanchoredCount,
-          inputTokens,
-          outputTokens,
+          inputTokens: totalInputTokens,
+          outputTokens: totalOutputTokens,
           durationMs,
           errorMessage: null,
         },
@@ -325,9 +609,9 @@ export class CaseAnalysisService {
           .recordUsage({
             organizationId: actor.organizationId,
             eventType: UsageEventType.CASE_CROSS_ANALYSIS,
-            modelId: this.modelId,
-            inputTokens,
-            outputTokens,
+            modelId,
+            inputTokens: totalInputTokens,
+            outputTokens: totalOutputTokens,
             stageTimingsMs: { crossAnalysisMs: durationMs },
             discardedPromisesCount:
               verifiedResult.stats.discardedUnanchoredCount,
@@ -339,15 +623,19 @@ export class CaseAnalysisService {
       await this.caseAccess
         .recordAudit({
           organizationId: actor.organizationId,
-          caseId: legalCase.id,
+          caseId: legalCaseId,
           userId: actor.id,
           action: CaseAuditAction.RUN_CROSS_ANALYSIS,
           resourceType: 'CASE',
           resourceId: completed.id,
           req,
           metadata: {
-            meetingsCount: meetingsWithTranscript.length,
+            meetingsCount: meetings.length,
             documentsCount: documents.length,
+            usedMapReduce: useMapReduce,
+            mapBlocksProcessed: useMapReduce ? blocks.length : 1,
+            ragMode: ragContext.mode,
+            modelTier,
             discardedUnanchoredCount:
               verifiedResult.stats.discardedUnanchoredCount,
             totalAnchoredFindings: verifiedResult.stats.totalAnchoredFindings,
@@ -355,17 +643,29 @@ export class CaseAnalysisService {
         })
         .catch(() => undefined);
 
+      this.meetingsGateway?.emitCaseAnalysisCompleted(
+        actor.id,
+        actor.organizationId,
+        {
+          caseId: legalCaseId,
+          analysisId: completed.id,
+          status: 'COMPLETED',
+          anchoredCount: verifiedResult.stats.totalAnchoredFindings,
+          discardedUnanchoredCount:
+            verifiedResult.stats.discardedUnanchoredCount,
+        },
+      );
+
       return completed;
     } catch (error) {
       const durationMs = Date.now() - startedAt;
       const message =
         error instanceof Error ? error.message : 'Falha na chamada ao Bedrock.';
       this.logger.warn(
-        `[CaseAnalysis] Falha no cruzamento caseId=${caseId}: ${message}`,
+        `[CaseAnalysis] Falha no cruzamento caseId=${legalCaseId}: ${message}`,
       );
 
-      // Mesmo em falha de IA, preserva os incidentes processuais detectados deterministicamente
-      const fallbackIncidents = scanProceduralIncidents(meetingsWithTranscript);
+      const fallbackIncidents = scanProceduralIncidents(meetings);
       const fallbackResult: VerifiedCaseAnalysisResult = {
         executiveOverview:
           'A síntese cruzada por IA não pôde ser concluída neste momento, mas os incidentes processuais determinísticos abaixo foram preservados.',
@@ -374,31 +674,36 @@ export class CaseAnalysisService {
         thesisMatrix: [],
         proceduralIncidents: fallbackIncidents,
         stats: {
-          meetingsAnalyzed: meetingsWithTranscript.length,
+          meetingsAnalyzed: meetings.length,
           documentsAnalyzed: documents.length,
           totalAnchoredFindings: fallbackIncidents.length,
           potentialConfessionsCount: 0,
           witnessContradictionsCount: 0,
           proceduralIncidentsCount: fallbackIncidents.length,
           discardedUnanchoredCount: 0,
+          modelTier,
         },
       };
 
+      const errorText =
+        'Não foi possível concluir a análise por IA no Amazon Bedrock. Incidentes determinísticos preservados.';
+
       const failedRecord = await this.prisma.caseAnalysis.update({
-        where: { id: analysisRecord.id },
+        where: { id: analysisRecordId },
         data: {
           status: CaseAnalysisStatus.FAILED,
           result: fallbackResult as unknown as Prisma.InputJsonValue,
+          inputTokens: totalInputTokens,
+          outputTokens: totalOutputTokens,
           durationMs,
-          errorMessage:
-            'Não foi possível concluir a análise por IA no Amazon Bedrock. Incidentes determinísticos preservados.',
+          errorMessage: errorText,
         },
       });
 
       await this.caseAccess
         .recordAudit({
           organizationId: actor.organizationId,
-          caseId: legalCase.id,
+          caseId: legalCaseId,
           userId: actor.id,
           action: CaseAuditAction.RUN_CROSS_ANALYSIS,
           resourceType: 'CASE',
@@ -406,11 +711,24 @@ export class CaseAnalysisService {
           req,
           metadata: {
             status: 'FAILED',
-            meetingsCount: meetingsWithTranscript.length,
+            meetingsCount: meetings.length,
             documentsCount: documents.length,
           },
         })
         .catch(() => undefined);
+
+      this.meetingsGateway?.emitCaseAnalysisCompleted(
+        actor.id,
+        actor.organizationId,
+        {
+          caseId: legalCaseId,
+          analysisId: failedRecord.id,
+          status: 'FAILED',
+          anchoredCount: fallbackIncidents.length,
+          discardedUnanchoredCount: 0,
+          errorMessage: errorText,
+        },
+      );
 
       return failedRecord;
     }
@@ -499,8 +817,318 @@ export class CaseAnalysisService {
     };
   }
 
-  private async buildCrossAnalysisPrompt(params: {
+  private async invokeBedrock(
+    modelId: string,
+    promptText: string,
+    maxTokens: number,
+  ): Promise<{ text: string; inputTokens: number; outputTokens: number }> {
+    const response = await this.bedrock.send(
+      new ConverseCommand({
+        modelId,
+        system: [
+          {
+            text:
+              'Você é um auditor jurídico forense especialista em Direito Brasileiro (CLT/CPC). ' +
+              'Responda EXCLUSIVAMENTE em JSON estrito válido (sem markdown, sem comentários). ' +
+              'REGRA ABSOLUTA ANTI-ALUCINAÇÃO: toda citação de áudio (verbatimQuote) DEVE ser copiada literalmente dos segmentos fornecidos, ' +
+              'preservando fielmente negações ("não", "nunca", "jamais") e números/horários exatos, ' +
+              'usando exatamente o meetingId e os segmentIds reais fornecidos no contexto. Nunca invente falas, páginas ou fatos.',
+          },
+        ],
+        messages: [
+          {
+            role: 'user',
+            content: [{ text: promptText }],
+          },
+        ],
+        inferenceConfig: {
+          maxTokens,
+          temperature: 0.1,
+        },
+      }),
+    );
+
+    const text =
+      response.output?.message?.content
+        ?.map((block) => ('text' in block && block.text ? block.text : ''))
+        .join('\n')
+        .trim() ?? '';
+
+    return {
+      text,
+      inputTokens: response.usage?.inputTokens ?? 0,
+      outputTokens: response.usage?.outputTokens ?? 0,
+    };
+  }
+
+  private buildTranscriptBlocksAndFullText(params: {
+    meetings: MeetingForAnalysis[];
+    area: LegalArea;
+    meetingAliasToId: Map<string, string>;
+  }): {
+    fullText: string;
+    totalChars: number;
+    blocks: FormattedTranscriptBlock[];
+  } {
+    const { meetings, area, meetingAliasToId } = params;
+    const allLines: string[] = [];
+    const blocks: FormattedTranscriptBlock[] = [];
+    let blockCounter = 0;
+
+    meetings.forEach((m, idx) => {
+      const alias = `M${idx + 1}`;
+      meetingAliasToId.set(alias, m.id);
+      meetingAliasToId.set(m.id, m.id);
+
+      const segs = normalizeTranscriptSegments(m.transcriptSegments) ?? [];
+      const labels = parseSpeakerLabels(m.speakerLabels);
+      const hearingLabel = m.hearingLabel || m.title;
+      const header = `AUDIÊNCIA alias="${alias}" meetingId="${m.id}" rotulo="${hearingLabel}"`;
+
+      allLines.push(header);
+      const formattedRows: string[] = [];
+      for (const seg of segs) {
+        const spkKey = seg.speaker?.trim() || 'Speaker 0';
+        const label = labels?.[spkKey];
+        const spkDisplay = label
+          ? formatSpeakerChunkPrefix(label, area)
+          : `[${spkKey}]`;
+        const row = `[${alias}:${seg.id}] ${spkDisplay}: ${seg.text}`;
+        formattedRows.push(row);
+        allLines.push(row);
+      }
+      allLines.push('---');
+
+      // Divide em blocos respeitando fronteira de segmento com overlap de 2 segmentos
+      let cursor = 0;
+      while (cursor < formattedRows.length) {
+        const chunkRows: string[] = [header];
+        let charCount = header.length;
+        let end = cursor;
+        while (end < formattedRows.length) {
+          const nextRow = formattedRows[end];
+          if (
+            chunkRows.length > 1 &&
+            charCount + nextRow.length + 1 > MAX_MAP_BLOCK_CHARS
+          ) {
+            break;
+          }
+          chunkRows.push(nextRow);
+          charCount += nextRow.length + 1;
+          end += 1;
+        }
+        blocks.push({
+          blockIndex: blockCounter++,
+          meetingAlias: alias,
+          meetingId: m.id,
+          hearingLabel,
+          text: chunkRows.join('\n'),
+        });
+        if (end >= formattedRows.length) break;
+        cursor = Math.max(cursor + 1, end - MAP_BLOCK_OVERLAP_SEGMENTS);
+      }
+    });
+
+    const fullText = allLines.join('\n');
+    return {
+      fullText,
+      totalChars: fullText.length,
+      blocks,
+    };
+  }
+
+  private async buildRagDocumentContext(params: {
     organizationId: string;
+    caseId: string;
+    documents: DocumentForAnalysis[];
+    selectedTheses: LegalThesisTemplate[];
+    customPoints: string | null;
+  }): Promise<RagContextResult> {
+    const { organizationId, caseId, documents, selectedTheses, customPoints } =
+      params;
+
+    if (documents.length === 0) {
+      return {
+        text: 'Nenhuma peça PDF cadastrada neste processo.',
+        chunksUsed: 0,
+        mode: 'LEXICAL_FALLBACK',
+      };
+    }
+
+    const lines: string[] = [];
+    const docById = new Map<string, DocumentForAnalysis>();
+    for (const doc of documents) {
+      docById.set(doc.id, doc);
+      lines.push(
+        `DOCUMENTO id="${doc.id}" tipo="${doc.docType}" titulo="${doc.title}" paginas=${doc.pageCount ?? 1}`,
+      );
+      if (Array.isArray(doc.structuredClaims) && doc.structuredClaims.length > 0) {
+        lines.push('  Alegações estruturadas da peça:');
+        for (const claim of doc.structuredClaims.slice(0, 15)) {
+          if (claim && typeof claim === 'object') {
+            const c = claim as Record<string, unknown>;
+            const rawPage = c.pageNumber ?? c.page ?? 1;
+            const page =
+              typeof rawPage === 'number' || typeof rawPage === 'string'
+                ? String(rawPage)
+                : '1';
+            const rawSummary = c.claim ?? c.text ?? c.summary;
+            const summary =
+              typeof rawSummary === 'string' ? rawSummary.trim() : '';
+            if (summary) {
+              lines.push(`    - [Pág. ${page}] ${summary.slice(0, 350)}`);
+            }
+          }
+        }
+      }
+    }
+
+    // 1 consulta pgvector por tese selecionada (+ customPoints se houver)
+    const queries: string[] = selectedTheses.map(
+      (t) => `${t.title}: ${t.criteria.join('; ')}`,
+    );
+    if (customPoints) {
+      queries.push(customPoints);
+    }
+
+    const dedupChunks = new Map<
+      string,
+      { documentId: string; pageNumber: number; chunkIndex: number; content: string }
+    >();
+
+    for (const q of queries) {
+      try {
+        const hits = await this.caseDocuments.searchCaseDocumentChunks({
+          organizationId,
+          caseId,
+          queryText: q.slice(0, 1000),
+          limit: 8,
+        });
+        for (const hit of hits) {
+          const key = `${hit.documentId}:${hit.pageNumber}:${hit.chunkIndex}`;
+          if (!dedupChunks.has(key) && dedupChunks.size < MAX_RAG_CHUNKS) {
+            dedupChunks.set(key, hit);
+          }
+        }
+      } catch {
+        // Degradação graciosa para fallback lexical abaixo
+      }
+    }
+
+    if (dedupChunks.size > 0) {
+      lines.push('', 'TRECHOS RECUPERADOS VIA BUSCA SEMÂNTICA (PGVECTOR):');
+      for (const chunk of dedupChunks.values()) {
+        const doc = docById.get(chunk.documentId);
+        lines.push(
+          `[Doc id="${chunk.documentId}" tipo="${doc?.docType ?? 'OUTRO'}" [[PAGE:${chunk.pageNumber}]]]: ${chunk.content.slice(0, 900)}`,
+        );
+      }
+      return {
+        text: lines.join('\n'),
+        chunksUsed: dedupChunks.size,
+        mode: 'PGVECTOR',
+      };
+    }
+
+    // Fallback lexical por página [[PAGE:N]] priorizando DECISAO_SANEAMENTO, CONTESTACAO e PETICAO_INICIAL
+    const queryKeywords = new Set(
+      normalizeLegalText(queries.join(' '))
+        .split(' ')
+        .filter((w) => w.length >= 4),
+    );
+
+    const scoredPages: Array<{
+      doc: DocumentForAnalysis;
+      pageNumber: number;
+      content: string;
+      score: number;
+    }> = [];
+
+    for (const doc of documents) {
+      const rawText = doc.extractedText ?? '';
+      if (!rawText.trim()) continue;
+      const pageRegex = /\[\[PAGE:(\d+)\]\]\s*([\s\S]*?)(?=\[\[PAGE:\d+\]\]|$)/g;
+      let match: RegExpExecArray | null;
+      let foundExplicitPages = false;
+      const priorityBonus = DOC_TYPE_PRIORITY[doc.docType] ?? 1;
+
+      while ((match = pageRegex.exec(rawText)) !== null) {
+        foundExplicitPages = true;
+        const pageNum = Number(match[1]);
+        const content = match[2].trim();
+        if (!content) continue;
+        const norm = normalizeLegalText(content);
+        let hits = 0;
+        for (const kw of queryKeywords) {
+          if (norm.includes(kw)) hits += 1;
+        }
+        scoredPages.push({
+          doc,
+          pageNumber: pageNum,
+          content,
+          score: hits * 3 + priorityBonus,
+        });
+      }
+
+      if (!foundExplicitPages) {
+        scoredPages.push({
+          doc,
+          pageNumber: 1,
+          content: rawText.trim(),
+          score: priorityBonus,
+        });
+      }
+    }
+
+    scoredPages.sort((a, b) => b.score - a.score);
+    const selectedPages = scoredPages.slice(0, MAX_RAG_CHUNKS);
+    lines.push('', 'TRECHOS RELEVANTES DAS PEÇAS (SELEÇÃO LEXICAL POR PÁGINA):');
+    for (const p of selectedPages) {
+      lines.push(
+        `[Doc id="${p.doc.id}" tipo="${p.doc.docType}" [[PAGE:${p.pageNumber}]]]: ${p.content.slice(0, 1200)}`,
+      );
+    }
+
+    return {
+      text: lines.join('\n'),
+      chunksUsed: selectedPages.length,
+      mode: 'LEXICAL_FALLBACK',
+    };
+  }
+
+  private buildMapBlockPrompt(params: {
+    legalCase: {
+      title: string;
+      cnjNumber: string | null;
+      area: LegalArea;
+      court: string;
+      representingSide: string;
+    };
+    selectedTheses: LegalThesisTemplate[];
+    customPoints: string | null;
+    block: FormattedTranscriptBlock;
+  }): string {
+    const { legalCase, selectedTheses, customPoints, block } = params;
+    const thesesText = selectedTheses
+      .map((t) => `- [${t.key}] ${t.title}: ${t.criteria.join(' | ')}`)
+      .join('\n');
+
+    return [
+      `ETAPA MAP — EXTRAÇÃO DE FATOS ANCORADOS (BLOCO ${block.blockIndex + 1})`,
+      `PROCESSO: ${legalCase.title} | ÁREA: ${legalCase.area} | POLO: ${legalCase.representingSide}`,
+      'TESES ALVO:',
+      thesesText || '(Pontos controvertidos livres)',
+      ...(customPoints ? [`PONTOS CONTROVERTIDOS: ${customPoints}`] : []),
+      '',
+      'Extraia TODOS os fatos relevantes às teses, potenciais confissões do preposto/parte e declarações conflitantes presentes NESTE BLOCO.',
+      'REGRA RÍGIDA: copie verbatimQuote literalmente do segmento (mantendo negações e horários exatos) e preserve o identificador [M#:S###].',
+      'Retorne JSON: { "extractedFacts": [ { "meetingId": "M1", "segmentIds": ["S003"], "speaker": "...", "topic": "...", "verbatimQuote": "...", "potentialAdmission": true|false } ] }',
+      '',
+      block.text,
+    ].join('\n');
+  }
+
+  private assembleFinalPrompt(params: {
     legalCase: {
       id: string;
       title: string;
@@ -509,32 +1137,19 @@ export class CaseAnalysisService {
       court: string;
       representingSide: string;
     };
-    meetings: Array<{
-      id: string;
-      title: string;
-      hearingLabel: string | null;
-      transcriptSegments: unknown;
-      speakerLabels: unknown;
-    }>;
-    documents: Array<{
-      id: string;
-      docType: string;
-      title: string;
-      pageCount: number | null;
-      extractedText: string | null;
-      structuredClaims: unknown;
-    }>;
     selectedTheses: LegalThesisTemplate[];
     customPoints: string | null;
-    meetingAliasToId: Map<string, string>;
-  }): Promise<string> {
+    ragContextText: string;
+    transcriptSectionTitle: string;
+    transcriptBody: string;
+  }): string {
     const {
       legalCase,
-      meetings,
-      documents,
       selectedTheses,
       customPoints,
-      meetingAliasToId,
+      ragContextText,
+      transcriptSectionTitle,
+      transcriptBody,
     } = params;
 
     const lines: string[] = [
@@ -551,84 +1166,12 @@ export class CaseAnalysisService {
       }
     }
     if (customPoints) {
-      lines.push(`PONTOS CONTROVERTIDOS ADICIONAIS (SANEAMENTO / ADVOGADO):`);
+      lines.push('PONTOS CONTROVERTIDOS ADICIONAIS (SANEAMENTO / ADVOGADO):');
       lines.push(customPoints);
     }
 
-    lines.push('', '=== PEÇAS PROCESSUAIS (PDFs) ===');
-    let docsBudget = MAX_DOCS_CHARS_IN_PROMPT;
-    const semanticQuery = [
-      ...selectedTheses.map((t) => `${t.title}: ${t.criteria.join('; ')}`),
-      customPoints ?? '',
-    ]
-      .join(' ')
-      .trim();
-
-    let semanticChunksText = '';
-    if (documents.length > 0 && semanticQuery) {
-      try {
-        const hits = await this.caseDocuments.searchCaseDocumentChunks({
-          organizationId: params.organizationId,
-          caseId: legalCase.id,
-          queryText: semanticQuery.slice(0, 1000),
-          limit: 6,
-        });
-        if (hits.length > 0) {
-          semanticChunksText = hits
-            .map(
-              (h) =>
-                `[Doc ${h.documentId} | Pág. ${h.pageNumber}]: ${h.content.slice(0, 450)}`,
-            )
-            .join('\n');
-        }
-      } catch {
-        // Degradação graciosa: usa extractedText abaixo
-      }
-    }
-
-    if (documents.length === 0) {
-      lines.push('Nenhuma peça PDF cadastrada neste processo.');
-    } else {
-      for (const doc of documents) {
-        if (docsBudget <= 0) break;
-        const header = `DOCUMENTO id="${doc.id}" tipo="${doc.docType}" titulo="${doc.title}" paginas=${doc.pageCount ?? 1}`;
-        const rawText = (doc.extractedText ?? '').slice(
-          0,
-          Math.min(docsBudget, 5000),
-        );
-        docsBudget -= rawText.length;
-        lines.push(header, rawText, '---');
-      }
-      if (semanticChunksText) {
-        lines.push('TRECHOS SEMÂNTICOS RELEVANTES:', semanticChunksText);
-      }
-    }
-
-    lines.push('', '=== AUDIÊNCIAS TRANSCRITAS (MULTI-VÍDEO) ===');
-    let transcriptBudget = MAX_TRANSCRIPT_CHARS_IN_PROMPT;
-    meetings.forEach((m, idx) => {
-      const alias = `M${idx + 1}`;
-      meetingAliasToId.set(alias, m.id);
-      meetingAliasToId.set(m.id, m.id);
-
-      const segs = normalizeTranscriptSegments(m.transcriptSegments) ?? [];
-      const labels = parseSpeakerLabels(m.speakerLabels);
-      lines.push(
-        `AUDIÊNCIA alias="${alias}" meetingId="${m.id}" rotulo="${m.hearingLabel || m.title}"`,
-      );
-      for (const seg of segs) {
-        if (transcriptBudget <= 0) break;
-        const spkKey = seg.speaker?.trim() || 'Speaker 0';
-        const label = labels?.[spkKey];
-        const spkDisplay = label
-          ? formatSpeakerChunkPrefix(label, legalCase.area)
-          : `[${spkKey}]`;
-        const row = `[${alias}:${seg.id}] ${spkDisplay}: ${seg.text}`;
-        transcriptBudget -= row.length;
-        lines.push(row);
-      }
-      lines.push('---');
-    });
+    lines.push('', '=== PEÇAS PROCESSUAIS (PDFs) ===', ragContextText);
+    lines.push('', transcriptSectionTitle, transcriptBody);
 
     lines.push(
       '',

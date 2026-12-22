@@ -1,5 +1,6 @@
-import { Module } from '@nestjs/common';
+import { forwardRef, Module } from '@nestjs/common';
 import { BillingModule } from '../billing/billing.module.js';
+import { MeetingsModule } from '../meetings/meetings.module.js';
 import { PrismaModule } from '../prisma/prisma.module.js';
 import { SemanticMemoryModule } from '../semantic-memory/semantic-memory.module.js';
 import { CaseAccessService } from './case-access.service.js';
@@ -13,7 +14,12 @@ import { LegalDemoSeederService } from './legal-demo-seeder.service.js';
 import { MediaRetentionWorker } from './media-retention.worker.js';
 
 @Module({
-  imports: [PrismaModule, SemanticMemoryModule, BillingModule],
+  imports: [
+    PrismaModule,
+    SemanticMemoryModule,
+    BillingModule,
+    forwardRef(() => MeetingsModule),
+  ],
   controllers: [CasesController],
   providers: [
     CaseAccessService,

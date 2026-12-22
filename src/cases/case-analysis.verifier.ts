@@ -14,6 +14,19 @@ import {
 export const INFORMANT_EVIDENTIARY_WARNING =
   'Envolve depoimento de Informante (peso probatório reduzido) — recomenda-se reforço documental.';
 
+export type QuoteRejectReason =
+  | 'MISSING_SEGMENT'
+  | 'UNANCHORED'
+  | 'NEGATION_MISMATCH'
+  | 'NUMERIC_MISMATCH';
+
+export interface DiscardReasonsStats {
+  unanchored: number;
+  negationMismatch: number;
+  numericMismatch: number;
+  missingSegment: number;
+}
+
 export interface VerifierMeetingInput {
   id: string;
   title: string;
@@ -38,10 +51,17 @@ export interface VerifiedVideoQuote {
   startSeconds: number;
   endSeconds: number;
   verbatimQuote: string;
+  actualSegmentText?: string;
+  originalAiSegmentText?: string;
   speakerKey: string;
   speakerName?: string;
   speakerRole?: SpeakerLegalRole;
   evidentiaryWeight: EvidentiaryWeight;
+}
+
+export interface VerifyVideoQuoteOutcome {
+  quote: VerifiedVideoQuote | null;
+  reason?: QuoteRejectReason;
 }
 
 export interface VerifiedDocumentContradiction {
@@ -125,34 +145,61 @@ export interface VerifiedCaseAnalysisResult {
     witnessContradictionsCount: number;
     proceduralIncidentsCount: number;
     discardedUnanchoredCount: number;
+    discardReasons?: DiscardReasonsStats;
+    totalTranscriptChars?: number;
+    transcriptCoveragePct?: number;
+    mapBlocksProcessed?: number;
+    usedMapReduce?: boolean;
+    ragChunksUsed?: number;
+    ragMode?: 'PGVECTOR' | 'LEXICAL_FALLBACK';
+    modelTier?: 'ENTERPRISE' | 'STANDARD';
   };
 }
+
+const NEGATION_MARKERS = new Set([
+  'nao',
+  'nunca',
+  'jamais',
+  'nem',
+  'sem',
+  'nenhum',
+  'nenhuma',
+  'nada',
+  'ninguem',
+]);
 
 export function normalizeLegalText(input: string): string {
   return input
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()
+    .replace(/\b(\d{1,2})\s*[:h]\s*(\d{2})\b/g, '$1h$2')
     .replace(/[^\p{L}\p{N}\s]/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }
 
-function tokenizeNormalized(input: string): string[] {
+function tokenizeWords(input: string): string[] {
+  const norm = normalizeLegalText(input);
+  if (!norm) return [];
+  return norm.split(' ').filter((tok) => tok.length >= 1);
+}
+
+function tokenizeForDocOverlap(input: string): string[] {
   const norm = normalizeLegalText(input);
   if (!norm) return [];
   return norm.split(' ').filter((tok) => tok.length >= 2);
 }
 
-function tokenOverlapRatio(quote: string, windowText: string): number {
-  const quoteTokens = tokenizeNormalized(quote);
+function docTokenOverlapRatio(quote: string, windowText: string): number {
+  const quoteTokens = tokenizeForDocOverlap(quote);
   if (quoteTokens.length === 0) return 0;
   const normQuote = normalizeLegalText(quote);
   const normWindow = normalizeLegalText(windowText);
   if (normQuote.length >= 12 && normWindow.includes(normQuote)) {
     return 1;
   }
-  const windowSet = new Set(tokenizeNormalized(windowText));
+  const windowSet = new Set(tokenizeForDocOverlap(windowText));
   let matched = 0;
   for (const tok of quoteTokens) {
     if (windowSet.has(tok)) matched += 1;
@@ -160,24 +207,208 @@ function tokenOverlapRatio(quote: string, windowText: string): number {
   return matched / quoteTokens.length;
 }
 
-export function verifyVideoQuote(
+/**
+ * Extrai números, horários e valores monetários/percentuais de forma normalizada.
+ * Ex.: "19h30" e "19:30" -> "19:30", "1.500" -> "1500", "100%" -> "100%".
+ */
+export function extractNormalizedNumericTokens(raw: string): string[] {
+  const noAccents = raw
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+
+  const matches =
+    noAccents.match(
+      /\b\d{1,2}\s*(?:h|:)\s*\d{2}\b|\b\d{1,2}h\b|\b\d+(?:[.,]\d+)*%?/g,
+    ) ?? [];
+
+  const normalized: string[] = [];
+  for (const m of matches) {
+    const compact = m.replace(/\s+/g, '');
+    // Horário 19h30 ou 19:30 -> "19:30"
+    const hm = compact.match(/^(\d{1,2})(?:h|:)(\d{2})$/);
+    if (hm) {
+      normalized.push(`${Number(hm[1])}:${hm[2]}`);
+      continue;
+    }
+    // Horário fechado 18h -> "18h"
+    const hOnly = compact.match(/^(\d{1,2})h$/);
+    if (hOnly) {
+      normalized.push(`${Number(hOnly[1])}h`);
+      continue;
+    }
+    // Percentual
+    if (compact.endsWith('%')) {
+      const numPart = compact.slice(0, -1).replace(/\.(?=\d{3}\b)/g, '');
+      normalized.push(`${numPart}%`);
+      continue;
+    }
+    // Número comum (remove separador de milhar ponto)
+    const cleanNum = compact.replace(/\.(?=\d{3}\b)/g, '').replace(',', '.');
+    normalized.push(cleanNum);
+  }
+  return normalized;
+}
+
+interface BestWindowMatch {
+  passed: boolean;
+  startTokenIdx: number;
+  endTokenIdx: number;
+  matchedSliceText: string;
+  matchedWindowTokens: string[];
+}
+
+/**
+ * Trava 1 — Correspondência Contígua (N-gramas / Subsequência densa em janela compacta).
+ * Rejeita colagens artificiais de palavras soltas espalhadas por frases desconexas.
+ */
+function findBestContiguousWindow(
+  quoteTokens: string[],
+  windowTokens: string[],
+  normQuote: string,
+  normWindow: string,
+): BestWindowMatch {
+  if (quoteTokens.length === 0 || windowTokens.length === 0) {
+    return {
+      passed: false,
+      startTokenIdx: 0,
+      endTokenIdx: 0,
+      matchedSliceText: '',
+      matchedWindowTokens: [],
+    };
+  }
+
+  // Caminho exato de substring contígua
+  const exactPos = normWindow.indexOf(normQuote);
+  if (exactPos >= 0) {
+    const prefix = normWindow.slice(0, exactPos).trim();
+    const startIdx = prefix ? prefix.split(' ').length : 0;
+    const endIdx = Math.min(
+      windowTokens.length - 1,
+      startIdx + quoteTokens.length - 1,
+    );
+    const slice = windowTokens.slice(startIdx, endIdx + 1);
+    return {
+      passed: true,
+      startTokenIdx: startIdx,
+      endTokenIdx: endIdx,
+      matchedSliceText: slice.join(' '),
+      matchedWindowTokens: slice,
+    };
+  }
+
+  const qLen = quoteTokens.length;
+  const maxSpan =
+    qLen <= 5 ? qLen + 2 : Math.min(windowTokens.length, Math.ceil(qLen * 1.45) + 2);
+
+  // Bigramas da citação
+  const quoteBigrams: string[] = [];
+  for (let i = 0; i < qLen - 1; i += 1) {
+    quoteBigrams.push(`${quoteTokens[i]} ${quoteTokens[i + 1]}`);
+  }
+
+  let bestScore = -1;
+  let bestBigramRatio = 0;
+  let bestOrderedRatio = 0;
+  let bestStart = 0;
+  let bestEnd = Math.min(windowTokens.length - 1, maxSpan - 1);
+
+  const maxStart = Math.max(0, windowTokens.length - Math.min(qLen, windowTokens.length));
+  for (let start = 0; start <= maxStart; start += 1) {
+    const end = Math.min(windowTokens.length - 1, start + maxSpan - 1);
+    const slice = windowTokens.slice(start, end + 1);
+
+    // Subsequência ordenada dentro da janela compacta
+    let qi = 0;
+    let firstHit = -1;
+    let lastHit = -1;
+    for (let wi = 0; wi < slice.length && qi < qLen; wi += 1) {
+      if (slice[wi] === quoteTokens[qi]) {
+        if (firstHit === -1) firstHit = wi;
+        lastHit = wi;
+        qi += 1;
+      }
+    }
+    const orderedRatio = qi / qLen;
+
+    // Sobreposição de bigramas contíguos dentro da janela
+    let bigramRatio = 0;
+    if (quoteBigrams.length > 0 && slice.length >= 2) {
+      const sliceBigramSet = new Set<string>();
+      for (let i = 0; i < slice.length - 1; i += 1) {
+        sliceBigramSet.add(`${slice[i]} ${slice[i + 1]}`);
+      }
+      let bgMatches = 0;
+      for (const bg of quoteBigrams) {
+        if (sliceBigramSet.has(bg)) bgMatches += 1;
+      }
+      bigramRatio = bgMatches / quoteBigrams.length;
+    }
+
+    const combined = orderedRatio * 0.55 + bigramRatio * 0.45;
+    if (combined > bestScore) {
+      bestScore = combined;
+      bestOrderedRatio = orderedRatio;
+      bestBigramRatio = bigramRatio;
+      bestStart = firstHit >= 0 ? start + firstHit : start;
+      bestEnd = lastHit >= 0 ? start + lastHit : end;
+    }
+  }
+
+  const passed =
+    qLen <= 5
+      ? bestOrderedRatio >= 0.85 && bestEnd - bestStart + 1 <= qLen + 2
+      : bestBigramRatio >= 0.65 || bestOrderedRatio >= 0.75;
+
+  const matchedTokens = windowTokens.slice(bestStart, bestEnd + 1);
+  return {
+    passed,
+    startTokenIdx: bestStart,
+    endTokenIdx: bestEnd,
+    matchedSliceText: matchedTokens.join(' '),
+    matchedWindowTokens: matchedTokens,
+  };
+}
+
+function countNegations(tokens: string[]): number {
+  let count = 0;
+  for (const tok of tokens) {
+    if (NEGATION_MARKERS.has(tok)) count += 1;
+  }
+  return count;
+}
+
+/**
+ * Verificador Forense V2 (4 travas cumulativas):
+ *  1. Correspondência contígua (bigramas / subsequência compacta)
+ *  2. Polaridade e negações exatas (zero inversão de prova)
+ *  3. Números, valores e horários exatos
+ *  4. Preservação de actualSegmentText e originalAiSegmentText
+ */
+export function verifyVideoQuoteDetailed(
   meeting: VerifierMeetingInput,
   rawSegmentIds: unknown,
   rawVerbatimQuote: unknown,
-): VerifiedVideoQuote | null {
+): VerifyVideoQuoteOutcome {
   const segments = normalizeTranscriptSegments(meeting.transcriptSegments);
-  if (!segments || segments.length === 0) return null;
+  if (!segments || segments.length === 0) {
+    return { quote: null, reason: 'MISSING_SEGMENT' };
+  }
 
   const verbatimQuote =
     typeof rawVerbatimQuote === 'string' ? rawVerbatimQuote.trim() : '';
-  if (!verbatimQuote) return null;
+  if (!verbatimQuote) {
+    return { quote: null, reason: 'UNANCHORED' };
+  }
 
   const requestedIds = Array.isArray(rawSegmentIds)
     ? rawSegmentIds
         .map((id) => (typeof id === 'string' ? id.trim() : ''))
         .filter(Boolean)
     : [];
-  if (requestedIds.length === 0) return null;
+  if (requestedIds.length === 0) {
+    return { quote: null, reason: 'MISSING_SEGMENT' };
+  }
 
   // Aceita tanto "S003" quanto "M1:S003"
   const cleanIds = requestedIds.map((id) => {
@@ -195,24 +426,71 @@ export function verifyVideoQuote(
       matchedIndices.push(idx);
     }
   }
-  if (matchedIndices.length === 0) return null;
+  if (matchedIndices.length === 0) {
+    return { quote: null, reason: 'MISSING_SEGMENT' };
+  }
 
   const minIdx = Math.max(0, Math.min(...matchedIndices) - 1);
   const maxIdx = Math.min(segments.length - 1, Math.max(...matchedIndices) + 1);
-  const windowText = segments
+  const windowRawText = segments
     .slice(minIdx, maxIdx + 1)
     .map((s) => s.text)
     .join(' ');
 
-  const ratio = tokenOverlapRatio(verbatimQuote, windowText);
-  if (ratio < 0.7) {
-    return null;
+  const normQuote = normalizeLegalText(verbatimQuote);
+  const normWindow = normalizeLegalText(windowRawText);
+  const quoteTokens = tokenizeWords(verbatimQuote);
+  const windowTokens = tokenizeWords(windowRawText);
+
+  // TRAVA 1: Correspondência Contígua
+  const match = findBestContiguousWindow(
+    quoteTokens,
+    windowTokens,
+    normQuote,
+    normWindow,
+  );
+  if (!match.passed) {
+    return { quote: null, reason: 'UNANCHORED' };
   }
 
-  const primarySeg: ForensicTranscriptSegment =
-    segments[Math.min(...matchedIndices)];
+  // TRAVA 2: Polaridade e Negações Exatas (inclui 1 token imediatamente antes do trecho para detectar omissão de "não")
+  const contextStart = Math.max(0, match.startTokenIdx - 1);
+  const contextEnd = Math.min(windowTokens.length - 1, match.endTokenIdx);
+  const realWindowWithLead = windowTokens.slice(contextStart, contextEnd + 1);
+  const quoteNegs = countNegations(quoteTokens);
+  const realNegs = countNegations(realWindowWithLead);
+  if (quoteNegs !== realNegs) {
+    return { quote: null, reason: 'NEGATION_MISMATCH' };
+  }
+
+  // TRAVA 3: Números, Valores e Horários Exatos
+  const quoteNums = extractNormalizedNumericTokens(verbatimQuote);
+  if (quoteNums.length > 0) {
+    const realNumsSet = new Set(extractNormalizedNumericTokens(windowRawText));
+    for (const numTok of quoteNums) {
+      if (!realNumsSet.has(numTok)) {
+        return { quote: null, reason: 'NUMERIC_MISMATCH' };
+      }
+    }
+  }
+
+  // TRAVA 4: Preservação da Fala Literal Real (e originalText da IA se editado manualmente)
+  const uniqueIndices = Array.from(new Set(matchedIndices)).sort((a, b) => a - b);
+  const resolvedSegments = uniqueIndices.map((i) => segments[i]);
+  const actualSegmentText = resolvedSegments.map((s) => s.text).join(' ').trim();
+  const hasManualEdit = resolvedSegments.some(
+    (s) => Boolean(s.originalText && s.originalText !== s.text),
+  );
+  const originalAiSegmentText = hasManualEdit
+    ? resolvedSegments
+        .map((s) => s.originalText || s.text)
+        .join(' ')
+        .trim()
+    : undefined;
+
+  const primarySeg: ForensicTranscriptSegment = resolvedSegments[0];
   const lastSeg: ForensicTranscriptSegment =
-    segments[Math.max(...matchedIndices)];
+    resolvedSegments[resolvedSegments.length - 1];
   const speakerKey = primarySeg.speaker?.trim() || 'Speaker 0';
   const labels: SpeakerLabelsMap | null = parseSpeakerLabels(
     meeting.speakerLabels,
@@ -220,23 +498,34 @@ export function verifyVideoQuote(
   const label = labels?.[speakerKey];
 
   return {
-    anchored: true,
-    meetingId: meeting.id,
-    hearingLabel: meeting.hearingLabel?.trim() || meeting.title,
-    segmentIds: Array.from(
-      new Set(matchedIndices.map((i) => segments[i].id)),
-    ),
-    startSeconds: Math.max(0, Math.floor(primarySeg.startSeconds)),
-    endSeconds: Math.max(
-      Math.floor(primarySeg.startSeconds),
-      Math.ceil(lastSeg.endSeconds),
-    ),
-    verbatimQuote,
-    speakerKey,
-    ...(label?.name ? { speakerName: label.name } : {}),
-    ...(label?.role ? { speakerRole: label.role } : {}),
-    evidentiaryWeight: label?.evidentiaryWeight ?? 'NEUTRAL',
+    quote: {
+      anchored: true,
+      meetingId: meeting.id,
+      hearingLabel: meeting.hearingLabel?.trim() || meeting.title,
+      segmentIds: resolvedSegments.map((s) => s.id),
+      startSeconds: Math.max(0, Math.floor(primarySeg.startSeconds)),
+      endSeconds: Math.max(
+        Math.floor(primarySeg.startSeconds),
+        Math.ceil(lastSeg.endSeconds),
+      ),
+      verbatimQuote,
+      actualSegmentText,
+      ...(originalAiSegmentText ? { originalAiSegmentText } : {}),
+      speakerKey,
+      ...(label?.name ? { speakerName: label.name } : {}),
+      ...(label?.role ? { speakerRole: label.role } : {}),
+      evidentiaryWeight: label?.evidentiaryWeight ?? 'NEUTRAL',
+    },
   };
+}
+
+export function verifyVideoQuote(
+  meeting: VerifierMeetingInput,
+  rawSegmentIds: unknown,
+  rawVerbatimQuote: unknown,
+): VerifiedVideoQuote | null {
+  return verifyVideoQuoteDetailed(meeting, rawSegmentIds, rawVerbatimQuote)
+    .quote;
 }
 
 export function extractPageTextFromDocument(
@@ -269,7 +558,7 @@ export function verifyDocumentQuote(
     safePage,
   );
   if (!pageText) return { documentAnchored: false };
-  const ratio = tokenOverlapRatio(cleanExcerpt, pageText);
+  const ratio = docTokenOverlapRatio(cleanExcerpt, pageText);
   return { documentAnchored: ratio >= 0.6 };
 }
 
@@ -418,7 +707,24 @@ export function verifyAndNormalizeCrossAnalysis(params: {
   const docById = new Map<string, VerifierDocumentInput>();
   for (const d of documents) docById.set(d.id, d);
 
-  let discardedUnanchoredCount = 0;
+  const discardReasons: DiscardReasonsStats = {
+    unanchored: 0,
+    negationMismatch: 0,
+    numericMismatch: 0,
+    missingSegment: 0,
+  };
+
+  const recordDiscard = (reason?: QuoteRejectReason) => {
+    if (reason === 'NEGATION_MISMATCH') {
+      discardReasons.negationMismatch += 1;
+    } else if (reason === 'NUMERIC_MISMATCH') {
+      discardReasons.numericMismatch += 1;
+    } else if (reason === 'MISSING_SEGMENT') {
+      discardReasons.missingSegment += 1;
+    } else {
+      discardReasons.unanchored += 1;
+    }
+  };
 
   // 1) Depoimentos x Peças (PDFs)
   const documentContradictions: VerifiedDocumentContradiction[] = [];
@@ -432,25 +738,26 @@ export function verifyAndNormalizeCrossAnalysis(params: {
     const obj = entry as Record<string, unknown>;
     const meeting = resolveMeeting(obj.meetingId);
     if (!meeting) {
-      discardedUnanchoredCount += 1;
+      recordDiscard('MISSING_SEGMENT');
       continue;
     }
-    const videoQuote = verifyVideoQuote(
+    const outcome = verifyVideoQuoteDetailed(
       meeting,
       obj.segmentIds,
       obj.verbatimQuote,
     );
-    if (!videoQuote) {
-      discardedUnanchoredCount += 1;
+    if (!outcome.quote) {
+      recordDiscard(outcome.reason);
       continue;
     }
+    const videoQuote = outcome.quote;
 
     const doc =
       typeof obj.documentId === 'string'
         ? docById.get(obj.documentId.trim())
         : undefined;
     if (!doc) {
-      discardedUnanchoredCount += 1;
+      recordDiscard('MISSING_SEGMENT');
       continue;
     }
 
@@ -522,29 +829,31 @@ export function verifyAndNormalizeCrossAnalysis(params: {
     const rawA = obj.statementA as Record<string, unknown> | undefined;
     const rawB = obj.statementB as Record<string, unknown> | undefined;
     if (!rawA || !rawB) {
-      discardedUnanchoredCount += 1;
+      recordDiscard('MISSING_SEGMENT');
       continue;
     }
     const meetingA = resolveMeeting(rawA.meetingId);
     const meetingB = resolveMeeting(rawB.meetingId);
     if (!meetingA || !meetingB) {
-      discardedUnanchoredCount += 1;
+      recordDiscard('MISSING_SEGMENT');
       continue;
     }
-    const quoteA = verifyVideoQuote(
+    const outA = verifyVideoQuoteDetailed(
       meetingA,
       rawA.segmentIds,
       rawA.verbatimQuote,
     );
-    const quoteB = verifyVideoQuote(
+    const outB = verifyVideoQuoteDetailed(
       meetingB,
       rawB.segmentIds,
       rawB.verbatimQuote,
     );
-    if (!quoteA || !quoteB) {
-      discardedUnanchoredCount += 1;
+    if (!outA.quote || !outB.quote) {
+      recordDiscard(!outA.quote ? outA.reason : outB.reason);
       continue;
     }
+    const quoteA = outA.quote;
+    const quoteB = outB.quote;
 
     const involvesInformant =
       quoteA.evidentiaryWeight === 'REDUCED' ||
@@ -605,19 +914,19 @@ export function verifyAndNormalizeCrossAnalysis(params: {
         const evObj = rawEv as Record<string, unknown>;
         const evMeeting = resolveMeeting(evObj.meetingId);
         if (!evMeeting) {
-          discardedUnanchoredCount += 1;
+          recordDiscard('MISSING_SEGMENT');
           continue;
         }
-        const quote = verifyVideoQuote(
+        const outcome = verifyVideoQuoteDetailed(
           evMeeting,
           evObj.segmentIds,
           evObj.verbatimQuote,
         );
-        if (!quote) {
-          discardedUnanchoredCount += 1;
+        if (!outcome.quote) {
+          recordDiscard(outcome.reason);
           continue;
         }
-        verifiedEvidences.push(quote);
+        verifiedEvidences.push(outcome.quote);
       }
 
       const rawStatus =
@@ -632,7 +941,6 @@ export function verifyAndNormalizeCrossAnalysis(params: {
           ? rawStatus
           : 'NAO_ABORDADO';
 
-      // Guardrail: se todas as evidências foram descartadas, nunca afirmar PROVADO/POSSIVEL_CONFISSAO sem fala ancorada
       if (verifiedEvidences.length === 0 && status !== 'NAO_ABORDADO') {
         status = 'NAO_ABORDADO';
       }
@@ -680,6 +988,12 @@ export function verifyAndNormalizeCrossAnalysis(params: {
     0,
   );
 
+  const discardedUnanchoredCount =
+    discardReasons.unanchored +
+    discardReasons.negationMismatch +
+    discardReasons.numericMismatch +
+    discardReasons.missingSegment;
+
   return {
     executiveOverview,
     documentContradictions,
@@ -700,6 +1014,7 @@ export function verifyAndNormalizeCrossAnalysis(params: {
       witnessContradictionsCount: witnessContradictions.length,
       proceduralIncidentsCount: proceduralIncidents.length,
       discardedUnanchoredCount,
+      discardReasons,
     },
   };
 }

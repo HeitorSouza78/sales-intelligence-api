@@ -1,4 +1,4 @@
-import { Module } from '@nestjs/common';
+import { forwardRef, Module } from '@nestjs/common';
 import { AuthModule } from '../auth/auth.module.js';
 import { CasesModule } from '../cases/cases.module.js';
 import { SemanticMemoryModule } from '../semantic-memory/semantic-memory.module.js';
@@ -8,7 +8,7 @@ import { MeetingsService } from './meetings.service.js';
 import { WebhookSecretGuard } from './webhook-secret.guard.js';
 
 @Module({
-  imports: [AuthModule, SemanticMemoryModule, CasesModule],
+  imports: [AuthModule, SemanticMemoryModule, forwardRef(() => CasesModule)],
   controllers: [MeetingsController],
   providers: [MeetingsService, MeetingsGateway, WebhookSecretGuard],
   exports: [MeetingsGateway],

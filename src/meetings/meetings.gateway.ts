@@ -91,6 +91,15 @@ export function extractHandshakeToken(socket: Socket): string | null {
   return null;
 }
 
+export interface CaseAnalysisCompletedEvent {
+  caseId: string;
+  analysisId: string;
+  status: 'COMPLETED' | 'FAILED';
+  anchoredCount: number;
+  discardedUnanchoredCount: number;
+  errorMessage?: string;
+}
+
 @WebSocketGateway({
   cors: {
     origin: process.env.CORS_ORIGIN
@@ -196,6 +205,18 @@ export class MeetingsGateway
     this.server.to(targets).emit('meeting.bot_status', payload);
     this.logger.log(
       `Evento 'meeting.bot_status' emitido para userId=${ownerUserId} orgId=${organizationId} meetingId=${payload.meetingId} botStatus=${payload.botStatus}`,
+    );
+  }
+
+  emitCaseAnalysisCompleted(
+    actorUserId: string,
+    organizationId: string,
+    payload: CaseAnalysisCompletedEvent,
+  ): void {
+    const targets = [userRoom(actorUserId), orgManagersRoom(organizationId)];
+    this.server.to(targets).emit('case.analysis_completed', payload);
+    this.logger.log(
+      `Evento 'case.analysis_completed' emitido para userId=${actorUserId} orgId=${organizationId} caseId=${payload.caseId} analysisId=${payload.analysisId} status=${payload.status}`,
     );
   }
 }
