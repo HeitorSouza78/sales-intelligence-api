@@ -14,12 +14,23 @@ import { ConfigService } from '@nestjs/config';
 import {
   CaseAuditAction,
   MediaRetentionPolicy,
-  MeetingStatus,
+  Prisma,
 } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { CaseAccessService } from './case-access.service.js';
 
 const DEFAULT_INTERVAL_MS = 15 * 60 * 1000; // 15 minutos
+const RETENTION_BATCH_SIZE = 10;
+
+interface ClaimedRetentionRow {
+  id: string;
+  organization_id: string;
+  user_id: string;
+  case_id: string;
+  media_retention_policy: MediaRetentionPolicy;
+  analyzed_at: Date | null;
+  updated_at: Date;
+}
 
 const RETENTION_MS: Record<MediaRetentionPolicy, number> = {
   IMMEDIATE_AFTER_TRANSCRIPT: 0,
@@ -137,11 +148,15 @@ export class MediaRetentionWorker implements OnModuleInit, OnModuleDestroy {
         s3ObjectsDeleted = keys.length;
       }
     } catch (error) {
-      this.logger.warn(
-        `[MediaRetention] Falha ao apagar objetos S3 em ${prefix}: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
+      const reason = error instanceof Error ? error.message : String(error);
+      this.logger.error({
+        event: 'MEDIA_RETENTION_PURGE_FAILED',
+        organizationId: params.organizationId,
+        caseId: params.caseId,
+        meetingId: params.meetingId,
+        reason,
+      });
+      throw error;
     }
 
     await this.prisma.meeting.update({
@@ -173,46 +188,67 @@ export class MediaRetentionWorker implements OnModuleInit, OnModuleDestroy {
     this.isRunning = true;
 
     try {
-      const candidates = await this.prisma.meeting.findMany({
-        where: {
-          status: MeetingStatus.COMPLETED,
-          caseId: { not: null },
-          mediaPurgedAt: null,
-        },
-        select: {
-          id: true,
-          organizationId: true,
-          userId: true,
-          caseId: true,
-          analyzedAt: true,
-          updatedAt: true,
-          legalCase: {
-            select: { mediaRetentionPolicy: true },
-          },
-        },
-        take: 50,
-      });
+      // Claim atômico distribuído via FOR UPDATE SKIP LOCKED em lote (LIMIT 10)
+      // impedindo que duas réplicas no Render expurguem a mesma audiência simultaneamente.
+      const purged = await this.prisma.$transaction(async (tx) => {
+        const rows = await tx.$queryRaw<ClaimedRetentionRow[]>(Prisma.sql`
+          SELECT
+            m.id,
+            m.organization_id,
+            m.user_id,
+            m.case_id,
+            lc.media_retention_policy,
+            m.analyzed_at,
+            m.updated_at
+          FROM meetings m
+          INNER JOIN legal_cases lc ON lc.id = m.case_id
+          WHERE m.status = 'COMPLETED'
+            AND m.case_id IS NOT NULL
+            AND m.media_purged_at IS NULL
+            AND (
+              (lc.media_retention_policy = 'IMMEDIATE_AFTER_TRANSCRIPT')
+              OR (lc.media_retention_policy = 'HOURS_24' AND COALESCE(m.analyzed_at, m.updated_at) <= NOW() - INTERVAL '24 hours')
+              OR (lc.media_retention_policy = 'DAYS_7' AND COALESCE(m.analyzed_at, m.updated_at) <= NOW() - INTERVAL '7 days')
+              OR (lc.media_retention_policy = 'DAYS_30' AND COALESCE(m.analyzed_at, m.updated_at) <= NOW() - INTERVAL '30 days')
+              OR (lc.media_retention_policy = 'DAYS_90' AND COALESCE(m.analyzed_at, m.updated_at) <= NOW() - INTERVAL '90 days')
+            )
+          ORDER BY COALESCE(m.analyzed_at, m.updated_at) ASC
+          LIMIT ${RETENTION_BATCH_SIZE}
+          FOR UPDATE OF m SKIP LOCKED
+        `);
 
-      const nowMs = Date.now();
-      let purged = 0;
+        const nowMs = Date.now();
+        let purgedCount = 0;
 
-      for (const m of candidates) {
-        if (!m.caseId || !m.legalCase) continue;
-        const policy = m.legalCase.mediaRetentionPolicy;
-        const maxAgeMs = RETENTION_MS[policy] ?? RETENTION_MS.DAYS_90;
-        const refMs = (m.analyzedAt ?? m.updatedAt).getTime();
+        for (const row of rows) {
+          const policy = row.media_retention_policy;
+          const maxAgeMs = RETENTION_MS[policy] ?? RETENTION_MS.DAYS_90;
+          const refDate = row.analyzed_at ?? row.updated_at;
+          const refMs =
+            refDate instanceof Date
+              ? refDate.getTime()
+              : new Date(refDate).getTime();
 
-        if (nowMs - refMs >= maxAgeMs) {
-          await this.purgeMeetingMedia({
-            meetingId: m.id,
-            organizationId: m.organizationId,
-            userId: m.userId,
-            caseId: m.caseId,
-            reason: policy,
-          });
-          purged += 1;
+          if (nowMs - refMs < maxAgeMs) {
+            continue;
+          }
+
+          try {
+            await this.purgeMeetingMedia({
+              meetingId: row.id,
+              organizationId: row.organization_id,
+              userId: row.user_id,
+              caseId: row.case_id,
+              reason: policy,
+            });
+            purgedCount += 1;
+          } catch {
+            // Erro de S3 já logado com event='MEDIA_RETENTION_PURGE_FAILED'; segue o lote sem derrubar o worker.
+          }
         }
-      }
+
+        return purgedCount;
+      });
 
       return purged;
     } finally {

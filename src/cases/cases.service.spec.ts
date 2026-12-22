@@ -75,7 +75,7 @@ describe('Fase 1 — ACL de Segredo de Justiça, Auditoria, Retenção Efêmera 
     );
     expect(allowedSeller.legalCase.id).toBe('case-1');
 
-    // 4) Mesmo processo sigiloso acessado por MANAGER da org -> permitido sem ser membro explícito
+    // 4) Fase 6C (CPC Art. 189): mesmo processo sigiloso acessado por MANAGER NÃO-membro -> 403 Forbidden
     prisma.legalCase.findFirst.mockResolvedValueOnce({
       id: 'case-1',
       organizationId: 'org-1',
@@ -87,11 +87,12 @@ describe('Fase 1 — ACL de Segredo de Justiça, Auditoria, Retenção Efêmera 
       members: [],
     });
 
-    const allowedManager = await access.assertCanReadCase(
-      { id: 'u-mgr', role: 'MANAGER', organizationId: 'org-1' },
-      'case-1',
-    );
-    expect(allowedManager.legalCase.id).toBe('case-1');
+    await expect(
+      access.assertCanReadCase(
+        { id: 'u-mgr', role: 'MANAGER', organizationId: 'org-1' },
+        'case-1',
+      ),
+    ).rejects.toThrow(ForbiddenException);
   });
 
   it('CasesService.getCaseById registra auditoria VIEW_CASE com IP e User-Agent', async () => {

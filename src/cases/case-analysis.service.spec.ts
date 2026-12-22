@@ -117,6 +117,10 @@ describe('CaseAnalysisService (Fase 3 — Cruzamento Multi-Vídeo × PDFs)', () 
         overrides?.assertCanReadCase ??
         vi.fn().mockResolvedValue({ legalCase: { id: 'case-1' } }),
       recordAudit: vi.fn().mockResolvedValue(undefined),
+      getCaseSecretRouting: vi.fn().mockResolvedValue({
+        isSecretJustice: false,
+        memberUserIds: ['u-1'],
+      }),
     };
 
     const caseDocuments = {
@@ -575,6 +579,7 @@ describe('CaseAnalysisService (Fase 3 — Cruzamento Multi-Vídeo × PDFs)', () 
         analysisId: 'an-1',
         status: CaseAnalysisStatus.COMPLETED,
       }),
+      undefined,
     );
 
     // Anti-duplicidade: se já existe job RUNNING recente (< 10 min), reutiliza sem criar outro

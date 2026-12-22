@@ -91,6 +91,11 @@ export function extractHandshakeToken(socket: Socket): string | null {
   return null;
 }
 
+export interface SecretRoutingOptions {
+  isSecretJustice?: boolean;
+  authorizedMemberUserIds?: string[];
+}
+
 export interface CaseAnalysisCompletedEvent {
   caseId: string;
   analysisId: string;
@@ -181,18 +186,27 @@ export class MeetingsGateway
   }
 
   /**
-   * Emite o resultado da análise para o vendedor dono da reunião E para a sala
-   * de gestores da mesma organização (sem vazar dados entre organizações).
+   * Emite o resultado da análise:
+   * - Processo sob Segredo de Justiça: SOMENTE para salas user:<memberId> dos CaseMember autorizados (nunca broadcast para a org).
+   * - Processo normal / avulso: para o dono e sala de gestores da mesma organização.
    */
   emitMeetingAnalyzed(
     ownerUserId: string,
     organizationId: string,
     payload: MeetingAnalyzedEvent,
+    routing?: SecretRoutingOptions,
   ): void {
-    const targets = [userRoom(ownerUserId), orgManagersRoom(organizationId)];
+    const targets = this.resolveEventTargets(
+      ownerUserId,
+      organizationId,
+      routing,
+    );
+    if (targets.length === 0) {
+      return;
+    }
     this.server.to(targets).emit('meeting.analyzed', payload);
     this.logger.log(
-      `Evento 'meeting.analyzed' emitido para userId=${ownerUserId} orgId=${organizationId} meetingId=${payload.meetingId}`,
+      `Evento 'meeting.analyzed' emitido para userId=${ownerUserId} orgId=${organizationId} meetingId=${payload.meetingId}${routing?.isSecretJustice ? ' (SEGREDO_JUSTICA)' : ''}`,
     );
   }
 
@@ -200,8 +214,16 @@ export class MeetingsGateway
     ownerUserId: string,
     organizationId: string,
     payload: MeetingBotStatusEvent,
+    routing?: SecretRoutingOptions,
   ): void {
-    const targets = [userRoom(ownerUserId), orgManagersRoom(organizationId)];
+    const targets = this.resolveEventTargets(
+      ownerUserId,
+      organizationId,
+      routing,
+    );
+    if (targets.length === 0) {
+      return;
+    }
     this.server.to(targets).emit('meeting.bot_status', payload);
     this.logger.log(
       `Evento 'meeting.bot_status' emitido para userId=${ownerUserId} orgId=${organizationId} meetingId=${payload.meetingId} botStatus=${payload.botStatus}`,
@@ -212,11 +234,33 @@ export class MeetingsGateway
     actorUserId: string,
     organizationId: string,
     payload: CaseAnalysisCompletedEvent,
+    routing?: SecretRoutingOptions,
   ): void {
-    const targets = [userRoom(actorUserId), orgManagersRoom(organizationId)];
+    const targets = this.resolveEventTargets(
+      actorUserId,
+      organizationId,
+      routing,
+    );
+    if (targets.length === 0) {
+      return;
+    }
     this.server.to(targets).emit('case.analysis_completed', payload);
     this.logger.log(
-      `Evento 'case.analysis_completed' emitido para userId=${actorUserId} orgId=${organizationId} caseId=${payload.caseId} analysisId=${payload.analysisId} status=${payload.status}`,
+      `Evento 'case.analysis_completed' emitido para userId=${actorUserId} orgId=${organizationId} caseId=${payload.caseId} analysisId=${payload.analysisId} status=${payload.status}${routing?.isSecretJustice ? ' (SEGREDO_JUSTICA)' : ''}`,
     );
+  }
+
+  private resolveEventTargets(
+    fallbackUserId: string,
+    organizationId: string,
+    routing?: SecretRoutingOptions,
+  ): string[] {
+    if (routing?.isSecretJustice) {
+      const uniqueIds = Array.from(
+        new Set((routing.authorizedMemberUserIds ?? []).filter(Boolean)),
+      );
+      return uniqueIds.map((uid) => userRoom(uid));
+    }
+    return [userRoom(fallbackUserId), orgManagersRoom(organizationId)];
   }
 }

@@ -124,6 +124,15 @@ export class MeetingsController {
     return this.meetingsService.findOneById(id, req.user, req);
   }
 
+  @Get(':id/media-url')
+  @UseGuards(JwtAuthGuard)
+  getFreshMediaUrl(
+    @Req() req: AuthenticatedRequest,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
+    return this.meetingsService.getFreshMediaUrl(id, req.user, req);
+  }
+
   @Patch(':id/case')
   @UseGuards(JwtAuthGuard)
   linkCase(

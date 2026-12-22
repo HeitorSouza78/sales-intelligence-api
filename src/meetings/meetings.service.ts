@@ -17,6 +17,7 @@ import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import {
   BadRequestException,
   ForbiddenException,
+  GoneException,
   HttpException,
   HttpStatus,
   Injectable,
@@ -104,7 +105,18 @@ import { MeetingsGateway } from './meetings.gateway.js';
 
 const ALLOWED_CONTENT_TYPE = 'video/mp4';
 const PRESIGNED_URL_TTL_SECONDS = 15 * 60;
-const READ_PRESIGNED_URL_TTL_SECONDS = 60 * 60; // 1 hora para reprodução no player
+const MAX_READ_PRESIGNED_URL_TTL_SECONDS = 300; // 5 minutos máximo para leitura de mídia S3
+
+function resolveReadPresignedUrlTtlSeconds(raw?: string): number {
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return MAX_READ_PRESIGNED_URL_TTL_SECONDS;
+  }
+  return Math.min(
+    MAX_READ_PRESIGNED_URL_TTL_SECONDS,
+    Math.max(30, Math.floor(parsed)),
+  );
+}
 export const STALE_PENDING_THRESHOLD_MS = 30 * 60 * 1000; // 30 minutos
 const STALE_SWEEP_INTERVAL_MS = 10 * 60 * 1000; // 10 minutos
 const DEFAULT_PAGE_LIMIT = 20;
@@ -402,6 +414,7 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
   private readonly bedrockModelBasic: string;
   private readonly bedrockModelEnterprise: string;
   private readonly bucket: string;
+  private readonly readPresignedUrlTtlSeconds: number;
   private staleSweepTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(
@@ -419,6 +432,10 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
     @Optional() private readonly mediaRetentionWorker?: MediaRetentionWorker,
   ) {
     this.bucket = config.getOrThrow<string>('S3_BUCKET_NAME');
+    this.readPresignedUrlTtlSeconds = resolveReadPresignedUrlTtlSeconds(
+      config.get<string>('S3_READ_URL_EXPIRES_SECONDS') ??
+        process.env.S3_READ_URL_EXPIRES_SECONDS,
+    );
     const awsRegion = config.getOrThrow<string>('AWS_REGION');
     const bedrockRegion = config.get<string>('BEDROCK_REGION') || awsRegion;
     this.bedrockModelBasic =
@@ -984,6 +1001,85 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
+  async getFreshMediaUrl(
+    id: string,
+    actor: AuthenticatedUser,
+    req?: Request,
+  ): Promise<{
+    meetingId: string;
+    mediaUrl: string;
+    mediaType: MediaType;
+    mediaMimeType: string | null;
+    expiresInSeconds: number;
+  }> {
+    const meeting = await this.prisma.meeting.findFirst({
+      where: { id, organizationId: actor.organizationId },
+      select: {
+        id: true,
+        organizationId: true,
+        userId: true,
+        caseId: true,
+        mediaType: true,
+        mediaMimeType: true,
+        mediaS3Key: true,
+        audioUrl: true,
+        videoUrl: true,
+        mediaPurgedAt: true,
+      },
+    });
+
+    if (!meeting) {
+      throw new NotFoundException(`Meeting ${id} not found`);
+    }
+
+    if (meeting.caseId && this.caseAccess) {
+      await this.caseAccess.assertCanReadCase(actor, meeting.caseId);
+    } else if (actor.role !== UserRole.MANAGER && meeting.userId !== actor.id) {
+      throw new ForbiddenException(
+        'Você só tem permissão para visualizar as próprias audiências.',
+      );
+    }
+
+    if (meeting.mediaPurgedAt) {
+      throw new GoneException(
+        'A mídia desta audiência foi expurgada conforme a política de retenção do processo.',
+      );
+    }
+
+    const mediaSourceUri =
+      meeting.mediaType === MediaType.AUDIO
+        ? meeting.mediaS3Key
+          ? `s3://${this.bucket}/${meeting.mediaS3Key}`
+          : meeting.audioUrl ||
+            `s3://${this.bucket}/meetings/${meeting.userId}/${meeting.id}/audio.mp3`
+        : meeting.videoUrl;
+
+    const mediaUrl = await this.generateReadPresignedUrl(mediaSourceUri);
+
+    if (meeting.caseId && this.caseAccess) {
+      await this.caseAccess
+        .recordAudit({
+          organizationId: actor.organizationId,
+          caseId: meeting.caseId,
+          userId: actor.id,
+          action: CaseAuditAction.PLAY_MEDIA,
+          resourceType: 'HEARING',
+          resourceId: meeting.id,
+          req,
+          metadata: { refreshedUrl: true },
+        })
+        .catch(() => undefined);
+    }
+
+    return {
+      meetingId: meeting.id,
+      mediaUrl,
+      mediaType: meeting.mediaType ?? MediaType.VIDEO,
+      mediaMimeType: meeting.mediaMimeType ?? null,
+      expiresInSeconds: this.readPresignedUrlTtlSeconds,
+    };
+  }
+
   private async generateReadPresignedUrl(storedUrl: string): Promise<string> {
     const { bucket, key } = this.extractS3Location(storedUrl);
 
@@ -994,12 +1090,13 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
           Bucket: bucket,
           Key: key,
         }),
-        { expiresIn: READ_PRESIGNED_URL_TTL_SECONDS },
+        { expiresIn: this.readPresignedUrlTtlSeconds },
       );
     } catch (error) {
       this.logger.error(
-        `Failed to generate read presigned URL for ${storedUrl}`,
-        error,
+        `Failed to generate read presigned URL for s3://${bucket}/${key}: ${
+          error instanceof Error ? error.message : 'unknown error'
+        }`,
       );
       throw new InternalServerErrorException(
         'Could not generate video playback URL',
@@ -1471,6 +1568,7 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
       const {
         ownerUserId,
         organizationId,
+        meetingCaseId,
         alreadyUpToDate,
         enqueuedWebhooks,
         newlyBilledMinutes,
@@ -1480,6 +1578,7 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
             select: {
               id: true,
               organizationId: true,
+              caseId: true,
               title: true,
               userId: true,
               status: true,
@@ -1590,6 +1689,7 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
             return {
               ownerUserId: existing.userId,
               organizationId: existing.organizationId,
+              meetingCaseId: existing.caseId ?? null,
               alreadyUpToDate: true,
               enqueuedWebhooks: 0,
             };
@@ -1767,6 +1867,7 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
           return {
             ownerUserId: existing.userId,
             organizationId: existing.organizationId,
+            meetingCaseId: existing.caseId ?? null,
             alreadyUpToDate: false,
             enqueuedWebhooks: enqueuedCount,
             newlyBilledMinutes:
@@ -1808,35 +1909,52 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
         `[AWS Webhook Salvo com Sucesso] meetingId=${dto.meetingId} | score=${resolvedScore} | itens=${normalizedActionItems.length} | outbox=${enqueuedWebhooks}`,
       );
 
-      this.meetingsGateway.emitMeetingAnalyzed(ownerUserId, organizationId, {
-        meetingId: dto.meetingId,
-        status: targetStatus,
-        complianceScore: resolvedScore,
-        type: dto.type ?? null,
-        notes: resolvedNotes,
-        actionItems: serializedActionItems,
-        ...(dto.audioUrl ? { audioUrl: dto.audioUrl } : {}),
-        ...(dto.scorecardResults !== undefined
-          ? { scorecardResults: dto.scorecardResults }
-          : {}),
-        ...(dto.objections !== undefined ? { objections: dto.objections } : {}),
-        ...(dto.transcriptSegments !== undefined
-          ? { transcriptSegments: dto.transcriptSegments }
-          : {}),
-        ...(dto.talkMetrics !== undefined
-          ? { talkMetrics: dto.talkMetrics }
-          : {}),
-        ...(dto.dealHealth !== undefined ? { dealHealth: dto.dealHealth } : {}),
-        ...(dto.coachingRewrites !== undefined
-          ? { coachingRewrites: dto.coachingRewrites }
-          : {}),
-        ...(dto.handoffAudit !== undefined
-          ? { handoffAudit: dto.handoffAudit }
-          : {}),
-        ...(dto.whatsappKit !== undefined
-          ? { whatsappKit: dto.whatsappKit }
-          : {}),
-      });
+      const secretRouting =
+        meetingCaseId && this.caseAccess
+          ? await this.caseAccess
+              .getCaseSecretRouting(meetingCaseId, organizationId)
+              .catch(() => undefined)
+          : undefined;
+
+      this.meetingsGateway.emitMeetingAnalyzed(
+        ownerUserId,
+        organizationId,
+        {
+          meetingId: dto.meetingId,
+          status: targetStatus,
+          complianceScore: resolvedScore,
+          type: dto.type ?? null,
+          notes: resolvedNotes,
+          actionItems: serializedActionItems,
+          ...(dto.audioUrl ? { audioUrl: dto.audioUrl } : {}),
+          ...(dto.scorecardResults !== undefined
+            ? { scorecardResults: dto.scorecardResults }
+            : {}),
+          ...(dto.objections !== undefined ? { objections: dto.objections } : {}),
+          ...(dto.transcriptSegments !== undefined
+            ? { transcriptSegments: dto.transcriptSegments }
+            : {}),
+          ...(dto.talkMetrics !== undefined
+            ? { talkMetrics: dto.talkMetrics }
+            : {}),
+          ...(dto.dealHealth !== undefined ? { dealHealth: dto.dealHealth } : {}),
+          ...(dto.coachingRewrites !== undefined
+            ? { coachingRewrites: dto.coachingRewrites }
+            : {}),
+          ...(dto.handoffAudit !== undefined
+            ? { handoffAudit: dto.handoffAudit }
+            : {}),
+          ...(dto.whatsappKit !== undefined
+            ? { whatsappKit: dto.whatsappKit }
+            : {}),
+        },
+        secretRouting?.isSecretJustice
+          ? {
+              isSecretJustice: true,
+              authorizedMemberUserIds: secretRouting.memberUserIds,
+            }
+          : undefined,
+      );
 
       // Sinal leve em memória para o worker durável do Outbox disparar quase instantaneamente.
       if (enqueuedWebhooks > 0) {

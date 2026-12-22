@@ -73,7 +73,15 @@ const CLAIM_EXTRACTABLE_TYPES = new Set<CaseDocumentType>([
 
 const DEFAULT_BEDROCK_MODEL = 'amazon.nova-lite-v1:0';
 const PDF_UPLOAD_URL_TTL_SEC = 15 * 60;
-const PDF_DOWNLOAD_URL_TTL_SEC = 10 * 60;
+const MAX_READ_PRESIGNED_URL_TTL_SEC = 300; // 5 minutos (máximo permitido para leitura)
+
+function resolveReadUrlTtlSeconds(raw?: string): number {
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return MAX_READ_PRESIGNED_URL_TTL_SEC;
+  }
+  return Math.min(MAX_READ_PRESIGNED_URL_TTL_SEC, Math.max(30, Math.floor(parsed)));
+}
 
 function toVectorLiteral(vec: number[]): string {
   return `[${vec.map((n) => (Number.isFinite(n) ? Number(n.toFixed(6)) : 0)).join(',')}]`;
@@ -99,6 +107,7 @@ export class CaseDocumentsService {
   private readonly bedrock: BedrockRuntimeClient;
   private readonly bucket: string;
   private readonly bedrockModel: string;
+  private readonly readUrlTtlSec: number;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -120,6 +129,10 @@ export class CaseDocumentsService {
       config?.get<string>('S3_BUCKET_NAME') ??
       process.env.S3_BUCKET_NAME ??
       'dev-bucket';
+    this.readUrlTtlSec = resolveReadUrlTtlSeconds(
+      config?.get<string>('S3_READ_URL_EXPIRES_SECONDS') ??
+        process.env.S3_READ_URL_EXPIRES_SECONDS,
+    );
     this.bedrockModel =
       config?.get<string>('BEDROCK_MODEL_BASIC') ??
       process.env.BEDROCK_MODEL_BASIC ??
@@ -538,7 +551,7 @@ export class CaseDocumentsService {
         Key: doc.s3Key,
         ResponseContentDisposition: `inline; filename="${doc.fileName.replace(/"/g, '')}"`,
       }),
-      { expiresIn: PDF_DOWNLOAD_URL_TTL_SEC },
+      { expiresIn: this.readUrlTtlSec },
     );
 
     await this.caseAccess.recordAudit({
@@ -556,7 +569,7 @@ export class CaseDocumentsService {
       documentId: doc.id,
       fileName: doc.fileName,
       downloadUrl,
-      expiresInSeconds: PDF_DOWNLOAD_URL_TTL_SEC,
+      expiresInSeconds: this.readUrlTtlSec,
     };
   }
 

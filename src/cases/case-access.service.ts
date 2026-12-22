@@ -39,9 +39,9 @@ export class CaseAccessService {
   constructor(private readonly prisma: PrismaService) {}
 
   /**
-   * Valida acesso de leitura ao processo com isolamento multi-tenant + ACL de Segredo de Justiça.
+   * Valida acesso de leitura ao processo com isolamento multi-tenant + ACL estrita de Segredo de Justiça (CPC Art. 189).
    * - Outra organização -> 404 NotFoundException (sem vazar existência).
-   * - isSecretJustice === true -> apenas MANAGER ou membro listado em CaseMember (else 403).
+   * - isSecretJustice === true -> SOMENTE usuários explicitamente listados em CaseMember (inclusive MANAGER recebe 403 se não for membro).
    * - isSecretJustice === false -> MANAGER vê todos; SELLER vê criados por ele ou como CaseMember (else 403).
    */
   async assertCanReadCase(actor: AuthenticatedUser, caseId: string) {
@@ -64,16 +64,16 @@ export class CaseAccessService {
 
     const membership = legalCase.members[0] ?? null;
 
-    if (actor.role === UserRole.MANAGER) {
-      return { legalCase, membership };
-    }
-
     if (legalCase.isSecretJustice) {
       if (!membership) {
         throw new ForbiddenException(
-          'Processo sob Segredo de Justiça. Acesso restrito aos membros autorizados.',
+          'Acesso negado: processo sob Segredo de Justiça restrito aos membros autorizados.',
         );
       }
+      return { legalCase, membership };
+    }
+
+    if (actor.role === UserRole.MANAGER) {
       return { legalCase, membership };
     }
 
@@ -87,13 +87,29 @@ export class CaseAccessService {
   }
 
   /**
-   * Valida permissão de gestão do processo (OWNER ou MANAGER da organização).
+   * Valida permissão de gestão do processo:
+   * - Se isSecretJustice === true: exige CaseMember OWNER ou MANAGER que também seja CaseMember do processo.
+   * - Se isSecretJustice === false: exige OWNER ou MANAGER da organização.
    */
   async assertCanManageCase(actor: AuthenticatedUser, caseId: string) {
     const { legalCase, membership } = await this.assertCanReadCase(
       actor,
       caseId,
     );
+
+    if (legalCase.isSecretJustice) {
+      const canManageSecret =
+        membership !== null &&
+        (membership.role === CaseMemberRole.OWNER ||
+          actor.role === UserRole.MANAGER);
+      if (!canManageSecret) {
+        throw new ForbiddenException(
+          'Acesso negado: apenas o responsável (OWNER) ou Sócio/Admin membro pode gerenciar este processo sob Segredo de Justiça.',
+        );
+      }
+      return { legalCase, membership };
+    }
+
     if (
       actor.role !== UserRole.MANAGER &&
       membership?.role !== CaseMemberRole.OWNER
@@ -103,6 +119,29 @@ export class CaseAccessService {
       );
     }
     return { legalCase, membership };
+  }
+
+  /**
+   * Retorna metadados de sigilo e IDs dos CaseMember autorizados para roteamento estrito de eventos Socket.IO.
+   */
+  async getCaseSecretRouting(
+    caseId: string,
+    organizationId: string,
+  ): Promise<{ isSecretJustice: boolean; memberUserIds: string[] }> {
+    const legalCase = await this.prisma.legalCase.findFirst({
+      where: { id: caseId, organizationId },
+      select: {
+        isSecretJustice: true,
+        members: { select: { userId: true } },
+      },
+    });
+    if (!legalCase) {
+      return { isSecretJustice: false, memberUserIds: [] };
+    }
+    return {
+      isSecretJustice: legalCase.isSecretJustice,
+      memberUserIds: legalCase.members.map((m) => m.userId),
+    };
   }
 
   async recordAudit(params: {

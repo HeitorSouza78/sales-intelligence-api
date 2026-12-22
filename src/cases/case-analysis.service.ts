@@ -643,6 +643,10 @@ export class CaseAnalysisService {
         })
         .catch(() => undefined);
 
+      const secretRouting = await this.caseAccess
+        .getCaseSecretRouting(legalCaseId, actor.organizationId)
+        .catch(() => undefined);
+
       this.meetingsGateway?.emitCaseAnalysisCompleted(
         actor.id,
         actor.organizationId,
@@ -654,6 +658,12 @@ export class CaseAnalysisService {
           discardedUnanchoredCount:
             verifiedResult.stats.discardedUnanchoredCount,
         },
+        secretRouting?.isSecretJustice
+          ? {
+              isSecretJustice: true,
+              authorizedMemberUserIds: secretRouting.memberUserIds,
+            }
+          : undefined,
       );
 
       return completed;
@@ -717,6 +727,10 @@ export class CaseAnalysisService {
         })
         .catch(() => undefined);
 
+      const secretRouting = await this.caseAccess
+        .getCaseSecretRouting(legalCaseId, actor.organizationId)
+        .catch(() => undefined);
+
       this.meetingsGateway?.emitCaseAnalysisCompleted(
         actor.id,
         actor.organizationId,
@@ -728,6 +742,12 @@ export class CaseAnalysisService {
           discardedUnanchoredCount: 0,
           errorMessage: errorText,
         },
+        secretRouting?.isSecretJustice
+          ? {
+              isSecretJustice: true,
+              authorizedMemberUserIds: secretRouting.memberUserIds,
+            }
+          : undefined,
       );
 
       return failedRecord;

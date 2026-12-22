@@ -1,9 +1,20 @@
-import { IsBoolean, IsOptional, IsUUID } from 'class-validator';
+import {
+  IsBoolean,
+  IsOptional,
+  IsString,
+  IsUUID,
+  MaxLength,
+} from 'class-validator';
 
 export class ExportCaseDocxDto {
   @IsOptional()
   @IsUUID()
   analysisId?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  exportJustification?: string;
 
   @IsOptional()
   @IsBoolean()

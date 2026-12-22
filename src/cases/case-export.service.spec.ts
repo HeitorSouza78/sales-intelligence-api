@@ -1,5 +1,5 @@
 import { inflateRawSync } from 'node:zlib';
-import { ForbiddenException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException } from '@nestjs/common';
 import {
   CaseAuditAction,
   CasePartySide,
@@ -215,7 +215,7 @@ describe('CaseExportService (Fase 4 — Exportação Forense .docx)', () => {
     return { service, caseAccess };
   }
 
-  it('gera .docx válido com CNJ, SEGREDO DE JUSTIÇA no cabeçalho, recuo 4cm (2268), texto editado da Fase 2, selos humano/pendente e audita EXPORT_DOCX', async () => {
+  it('gera .docx válido com CNJ, SEGREDO DE JUSTIÇA no cabeçalho, marca nominal no rodapé, justificativa, recuo 4cm (2268), transcrição literal + nota de edição manual Fase 2 e audita EXPORT_DOCX', async () => {
     const { service, caseAccess } = buildHarness({ isSecretJustice: true });
 
     const { buffer, fileName } = await service.exportCaseDocx(
@@ -226,7 +226,10 @@ describe('CaseExportService (Fase 4 — Exportação Forense .docx)', () => {
         plan: 'GROWTH',
       },
       'case-1',
-      { includeFullTranscript: true },
+      {
+        includeFullTranscript: true,
+        exportJustification: 'Elaboração de Razões Finais — prazo fatal',
+      },
     );
 
     expect(fileName).toBe('caderno-prova-0010842-77.2026.5.15.0042.docx');
@@ -240,9 +243,24 @@ describe('CaseExportService (Fase 4 — Exportação Forense .docx)', () => {
       .filter(([name]) => name.startsWith('word/header'))
       .map(([, xml]) => xml)
       .join('\n');
+    const allFootersXml = Object.entries(xmlEntries)
+      .filter(([name]) => name.startsWith('word/footer'))
+      .map(([, xml]) => xml)
+      .join('\n');
 
     expect(allHeadersXml).toContain('0010842-77.2026.5.15.0042');
     expect(allHeadersXml).toContain('SEGREDO DE JUSTIÇA');
+
+    // Fase 6C: Marca nominal no rodapé de Segredo de Justiça
+    expect(allFootersXml).toContain('CONFIDENCIAL');
+    expect(allFootersXml).toContain('SEGREDO DE JUSTIÇA');
+    expect(allFootersXml).toContain('Exportado por Dr. Sócio Exportador (socio@escritorio.com)');
+
+    // Fase 6C: Justificativa e bloco literal do segmento + nota de edição manual
+    expect(docXml).toContain('Elaboração de Razões Finais — prazo fatal');
+    expect(docXml).toContain('Transcrição literal do segmento [S003]');
+    expect(docXml).toContain('Texto editado manualmente durante conferência humana');
+    expect(docXml).not.toContain('158-A');
 
     expect(docXml).toContain('0010842-77.2026.5.15.0042');
     expect(docXml).toContain('2268'); // recuo 4cm em twips
@@ -262,9 +280,40 @@ describe('CaseExportService (Fase 4 — Exportação Forense .docx)', () => {
           totalExportedFindings: 2,
           includeFullTranscript: true,
           isSecretJustice: true,
+          exportJustification: 'Elaboração de Razões Finais — prazo fatal',
         }),
       }),
     );
+  });
+
+  it('Fase 6C: bloqueia 400 BadRequestException quando isSecretJustice === true sem exportJustification (>= 8 chars)', async () => {
+    const { service } = buildHarness({ isSecretJustice: true });
+
+    await expect(
+      service.exportCaseDocx(
+        {
+          id: 'u-1',
+          role: UserRole.MANAGER,
+          organizationId: 'org-1',
+          plan: 'GROWTH',
+        },
+        'case-1',
+        {},
+      ),
+    ).rejects.toThrow(BadRequestException);
+
+    await expect(
+      service.exportCaseDocx(
+        {
+          id: 'u-1',
+          role: UserRole.MANAGER,
+          organizationId: 'org-1',
+          plan: 'GROWTH',
+        },
+        'case-1',
+        { exportJustification: 'curta' },
+      ),
+    ).rejects.toThrow(BadRequestException);
   });
 
   it('respeita onlyVerifiedFindings=true omitindo achados pendentes de conferência', async () => {

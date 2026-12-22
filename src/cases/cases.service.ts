@@ -1,3 +1,4 @@
+import { createHash, randomBytes } from 'node:crypto';
 import {
   DeleteObjectsCommand,
   ListObjectsV2Command,
@@ -31,6 +32,34 @@ import type {
   CreateLegalCaseDto,
   UpdateLegalCaseDto,
 } from './dto/cases.dto.js';
+
+export interface DeletionCertificate {
+  certificateId: string;
+  deletedAtUtc: string;
+  requestedBy: {
+    userId: string;
+    name: string;
+    email: string;
+  };
+  organizationId: string;
+  caseReference: {
+    caseId: string;
+    cnjNumber: string;
+    wasSecretJustice: boolean;
+  };
+  scopeDeleted: {
+    s3ObjectsDeleted: number;
+    documentsDeleted: number;
+    hearingsDeleted: number;
+    vectorChunksDeleted: number;
+    analysesDeleted: number;
+  };
+  residualPolicies: string;
+  integrityHashSha256: string;
+}
+
+const DELETION_RESIDUAL_POLICIES =
+  'Mídias e PDFs removidos imediatamente do S3; transcrições, análises e vetores pgvector removidos da base ativa; logs operacionais não armazenam transcrições ou peças; snapshots/backups automáticos do provedor de banco expiram conforme ciclo de retenção da nuvem (PITR).';
 
 @Injectable()
 export class CasesService {
@@ -78,13 +107,17 @@ export class CasesService {
   ) {
     const q = filters.q?.trim();
 
-    // ACL rigorosa:
-    // - MANAGER vê todos os processos da organização.
-    // - SELLER vê apenas processos onde é CaseMember (cobre sigilosos e normais)
-    //   OU processos NÃO sigilosos criados por ele.
+    // ACL rigorosa (CPC Art. 189):
+    // - Processos com isSecretJustice === true só aparecem para usuários listados em CaseMember (mesmo para MANAGER).
+    // - Processos NÃO sigilosos: MANAGER vê todos; SELLER vê onde é CaseMember ou criados por ele.
     const aclFilter: Prisma.LegalCaseWhereInput =
       actor.role === UserRole.MANAGER
-        ? {}
+        ? {
+            OR: [
+              { isSecretJustice: false },
+              { members: { some: { userId: actor.id } } },
+            ],
+          }
         : {
             OR: [
               { members: { some: { userId: actor.id } } },
@@ -172,7 +205,7 @@ export class CasesService {
       });
 
       return legalCase;
-    });
+    }, { maxWait: 10_000, timeout: 15_000 });
 
     await this.caseAccess.recordAudit({
       organizationId: actor.organizationId,
@@ -506,8 +539,9 @@ export class CasesService {
 
   /**
    * Exclusão total LGPD / Sigilo: remove PDFs do processo e mídias das audiências no S3
-   * em lotes, e remove LegalCase, CaseDocument, CaseDocumentChunk, CaseMember, CaseAuditLog
-   * e Meetings vinculadas no banco dentro de transação segura.
+   * em lotes, remove explicitamente chunks vetoriais pgvector (case_document_chunks e
+   * meeting_transcript_chunks), análises, documentos, audiências e o processo na transação,
+   * emitindo um Certificado de Exclusão com hash SHA-256 de integridade.
    */
   async deleteCase(
     actor: AuthenticatedUser,
@@ -516,19 +550,27 @@ export class CasesService {
   ) {
     await this.caseAccess.assertCanManageCase(actor, caseId);
 
-    const [legalCaseMeta, hearings, documentsCount] = await Promise.all([
-      this.prisma.legalCase.findFirst({
-        where: { id: caseId, organizationId: actor.organizationId },
-        select: { isDemo: true },
-      }),
-      this.prisma.meeting.findMany({
-        where: { caseId, organizationId: actor.organizationId },
-        select: { id: true, userId: true, isDemo: true },
-      }),
-      this.prisma.caseDocument.count({
-        where: { caseId, organizationId: actor.organizationId },
-      }),
-    ]);
+    const [legalCaseMeta, hearings, documentsCount, analysesCount, actorUser] =
+      await Promise.all([
+        this.prisma.legalCase.findFirst({
+          where: { id: caseId, organizationId: actor.organizationId },
+          select: { isDemo: true, cnjNumber: true, isSecretJustice: true },
+        }),
+        this.prisma.meeting.findMany({
+          where: { caseId, organizationId: actor.organizationId },
+          select: { id: true, userId: true, isDemo: true },
+        }),
+        this.prisma.caseDocument.count({
+          where: { caseId, organizationId: actor.organizationId },
+        }),
+        this.prisma.caseAnalysis.count({
+          where: { caseId, organizationId: actor.organizationId },
+        }),
+        this.prisma.user.findUnique({
+          where: { id: actor.id },
+          select: { name: true, email: true },
+        }),
+      ]);
 
     await this.caseAccess.recordAudit({
       organizationId: actor.organizationId,
@@ -541,6 +583,7 @@ export class CasesService {
       metadata: {
         hearingsCount: hearings.length,
         documentsCount,
+        analysesCount,
       },
     });
 
@@ -557,24 +600,91 @@ export class CasesService {
       );
     }
 
-    // 3. Remove reuniões vinculadas e o processo (cascata limpa documents, chunks, members, auditLogs)
-    await this.prisma.$transaction(async (tx) => {
-      if (hearings.length > 0) {
+    // 3. Remove chunks vetoriais pgvector, análises, audiências e o processo em transação atômica
+    const hearingIds = hearings.map((h) => h.id);
+    const txStats = await this.prisma.$transaction(async (tx) => {
+      const deletedDocChunks = tx.caseDocumentChunk?.deleteMany
+        ? await tx.caseDocumentChunk.deleteMany({
+            where: { caseId, organizationId: actor.organizationId },
+          })
+        : { count: 0 };
+
+      const deletedTranscriptChunks =
+        hearingIds.length > 0 && tx.meetingTranscriptChunk?.deleteMany
+          ? await tx.meetingTranscriptChunk.deleteMany({
+              where: {
+                meetingId: { in: hearingIds },
+                organizationId: actor.organizationId,
+              },
+            })
+          : { count: 0 };
+
+      const deletedAnalyses = tx.caseAnalysis?.deleteMany
+        ? await tx.caseAnalysis.deleteMany({
+            where: { caseId, organizationId: actor.organizationId },
+          })
+        : { count: analysesCount };
+
+      if (hearingIds.length > 0) {
         await tx.meeting.deleteMany({
           where: {
-            id: { in: hearings.map((h) => h.id) },
+            id: { in: hearingIds },
             organizationId: actor.organizationId,
           },
         });
       }
+
       await tx.legalCase.delete({ where: { id: caseId } });
-    });
+
+      return {
+        vectorChunksDeleted:
+          deletedDocChunks.count + deletedTranscriptChunks.count,
+        analysesDeleted: deletedAnalyses.count,
+      };
+    }, { maxWait: 10_000, timeout: 15_000 });
+
+    const deletedAt = new Date();
+    const ymd = deletedAt.toISOString().slice(0, 10).replace(/-/g, '');
+    const suffix = randomBytes(4).toString('hex').toUpperCase();
+    const certificateBase = {
+      certificateId: `OIT-DEL-${ymd}-${suffix}`,
+      deletedAtUtc: deletedAt.toISOString(),
+      requestedBy: {
+        userId: actor.id,
+        name: actorUser?.name?.trim() || 'Advogado',
+        email: actorUser?.email || '',
+      },
+      organizationId: actor.organizationId,
+      caseReference: {
+        caseId,
+        cnjNumber: legalCaseMeta?.cnjNumber || 'Pré-processual',
+        wasSecretJustice: Boolean(legalCaseMeta?.isSecretJustice),
+      },
+      scopeDeleted: {
+        s3ObjectsDeleted,
+        documentsDeleted: documentsCount,
+        hearingsDeleted: hearings.length,
+        vectorChunksDeleted: txStats.vectorChunksDeleted,
+        analysesDeleted: txStats.analysesDeleted,
+      },
+      residualPolicies: DELETION_RESIDUAL_POLICIES,
+    };
+
+    const integrityHashSha256 = createHash('sha256')
+      .update(JSON.stringify(certificateBase))
+      .digest('hex');
+
+    const deletionCertificate: DeletionCertificate = {
+      ...certificateBase,
+      integrityHashSha256,
+    };
 
     return {
       deleted: true,
       s3ObjectsDeleted,
       deletedHearingsCount: hearings.length,
       deletedDocumentsCount: documentsCount,
+      deletionCertificate,
     };
   }
 }

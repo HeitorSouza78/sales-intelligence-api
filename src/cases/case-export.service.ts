@@ -1,4 +1,8 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
 import {
   CaseAnalysisStatus,
   CaseAuditAction,
@@ -150,11 +154,18 @@ function makeHumanStatusParagraph(
   });
 }
 
+interface ForensicLiteralContext {
+  segmentIds: string[];
+  actualText: string;
+  wasManuallyEdited: boolean;
+}
+
 function makeForensicQuoteBlock(
   verbatimQuote: string,
   sourceLine: string,
+  literalContext?: ForensicLiteralContext | null,
 ): Paragraph[] {
-  return [
+  const paragraphs: Paragraph[] = [
     new Paragraph({
       indent: { left: FORENSIC_QUOTE_INDENT_TWIPS },
       spacing: { before: 60, after: 40, line: 240 },
@@ -178,7 +189,7 @@ function makeForensicQuoteBlock(
     }),
     new Paragraph({
       indent: { left: FORENSIC_QUOTE_INDENT_TWIPS },
-      spacing: { before: 0, after: 60 },
+      spacing: { before: 0, after: literalContext ? 40 : 60 },
       children: [
         new TextRun({
           text: `Fonte: ${sourceLine}`,
@@ -189,6 +200,55 @@ function makeForensicQuoteBlock(
       ],
     }),
   ];
+
+  if (literalContext && literalContext.actualText.trim()) {
+    const idsLabel =
+      literalContext.segmentIds.length > 0
+        ? literalContext.segmentIds.join(', ')
+        : 'segmento';
+    paragraphs.push(
+      new Paragraph({
+        indent: { left: FORENSIC_QUOTE_INDENT_TWIPS },
+        spacing: { before: 20, after: literalContext.wasManuallyEdited ? 20 : 60 },
+        shading: { type: ShadingType.CLEAR, fill: 'F9FAFB' },
+        children: [
+          new TextRun({
+            text: `Transcrição literal do segmento [${idsLabel}]: `,
+            bold: true,
+            size: 18,
+            color: COLOR_TEXT,
+            font: FONT_FAMILY,
+          }),
+          new TextRun({
+            text: literalContext.actualText.trim(),
+            size: 18,
+            color: COLOR_MUTED,
+            font: FONT_FAMILY,
+          }),
+        ],
+      }),
+    );
+
+    if (literalContext.wasManuallyEdited) {
+      paragraphs.push(
+        new Paragraph({
+          indent: { left: FORENSIC_QUOTE_INDENT_TWIPS },
+          spacing: { before: 0, after: 60 },
+          children: [
+            new TextRun({
+              text: '[Texto editado manualmente durante conferência humana; transcrição bruta original da IA preservada no histórico da plataforma]',
+              italics: true,
+              size: 17,
+              color: COLOR_AMBER,
+              font: FONT_FAMILY,
+            }),
+          ],
+        }),
+      );
+    }
+  }
+
+  return paragraphs;
 }
 
 function makeKeyValueRow(label: string, value: string): TableRow {
@@ -271,6 +331,13 @@ export class CaseExportService {
       throw new NotFoundException('Processo não encontrado.');
     }
 
+    const exportJustification = dto.exportJustification?.trim() || '';
+    if (legalCase.isSecretJustice && exportJustification.length < 8) {
+      throw new BadRequestException(
+        'Processos sob Segredo de Justiça exigem justificativa de exportação com no mínimo 8 caracteres.',
+      );
+    }
+
     const analysis = dto.analysisId
       ? await this.prisma.caseAnalysis.findFirst({
           where: {
@@ -294,6 +361,7 @@ export class CaseExportService {
     });
     const generatorName =
       userRecord?.name?.trim() || userRecord?.email || 'Advogado';
+    const generatorEmail = userRecord?.email?.trim() || '';
     const generatedAtStr = formatDateTimePtBr(new Date());
 
     const onlyVerified = dto.onlyVerifiedFindings === true;
@@ -366,21 +434,65 @@ export class CaseExportService {
     const totalExportedFindings = exportedFindingIds.length;
     const unverifiedCount = Math.max(0, totalExportedFindings - verifiedCount);
 
-    // Mapeia texto atual dos segmentos por meetingId:segmentId (refletindo edições manuais da Fase 2)
-    const liveSegmentTextMap = new Map<string, string>();
+    // Mapeia texto atual e flag de edição manual dos segmentos por meetingId:segmentId (Fase 2)
+    const liveSegmentMap = new Map<
+      string,
+      { text: string; wasManuallyEdited: boolean }
+    >();
     for (const m of legalCase.meetings) {
       const segs = normalizeTranscriptSegments(m.transcriptSegments) ?? [];
       for (const s of segs) {
-        liveSegmentTextMap.set(`${m.id}:${s.id}`, s.text);
+        liveSegmentMap.set(`${m.id}:${s.id}`, {
+          text: s.text,
+          wasManuallyEdited: Boolean(
+            s.originalText && s.originalText.trim() !== s.text.trim(),
+          ),
+        });
       }
     }
 
     const resolveCurrentQuoteText = (q: VerifiedVideoQuote): string => {
       if (q.segmentIds.length === 1) {
-        const live = liveSegmentTextMap.get(`${q.meetingId}:${q.segmentIds[0]}`);
-        if (live) return live;
+        const live = liveSegmentMap.get(`${q.meetingId}:${q.segmentIds[0]}`);
+        if (live) return live.text;
       }
       return q.verbatimQuote;
+    };
+
+    const resolveLiteralContext = (
+      meetingId: string,
+      segmentIds: string[],
+      fallbackActualText?: string,
+      fallbackOriginalAiText?: string,
+    ): ForensicLiteralContext | null => {
+      const resolvedTexts: string[] = [];
+      let wasManuallyEdited = Boolean(
+        fallbackOriginalAiText &&
+          fallbackActualText &&
+          fallbackOriginalAiText.trim() !== fallbackActualText.trim(),
+      );
+
+      for (const sid of segmentIds) {
+        const live = liveSegmentMap.get(`${meetingId}:${sid}`);
+        if (live) {
+          resolvedTexts.push(live.text);
+          if (live.wasManuallyEdited) {
+            wasManuallyEdited = true;
+          }
+        }
+      }
+
+      const actualText =
+        resolvedTexts.length > 0
+          ? resolvedTexts.join(' ')
+          : (fallbackActualText?.trim() ?? '');
+
+      if (!actualText) return null;
+      return {
+        segmentIds,
+        actualText,
+        wasManuallyEdited,
+      };
     };
 
     const partyLabel =
@@ -480,6 +592,14 @@ export class CaseExportService {
             'Política de Retenção de Mídia',
             RETENTION_PT[legalCase.mediaRetentionPolicy],
           ),
+          ...(exportJustification
+            ? [
+                makeKeyValueRow(
+                  'Justificativa da Exportação',
+                  exportJustification,
+                ),
+              ]
+            : []),
         ],
       }),
     );
@@ -748,6 +868,12 @@ export class CaseExportService {
           ...makeForensicQuoteBlock(
             resolveCurrentQuoteText(item.videoQuote),
             formatQuoteSource(item.videoQuote, legalCase.area),
+            resolveLiteralContext(
+              item.videoQuote.meetingId,
+              item.videoQuote.segmentIds,
+              item.videoQuote.actualSegmentText,
+              item.videoQuote.originalAiSegmentText,
+            ),
           ),
           new Paragraph({
             spacing: { before: 40, after: 60 },
@@ -852,6 +978,12 @@ export class CaseExportService {
           ...makeForensicQuoteBlock(
             resolveCurrentQuoteText(item.statementA),
             formatQuoteSource(item.statementA, legalCase.area),
+            resolveLiteralContext(
+              item.statementA.meetingId,
+              item.statementA.segmentIds,
+              item.statementA.actualSegmentText,
+              item.statementA.originalAiSegmentText,
+            ),
           ),
           new Paragraph({
             spacing: { before: 40, after: 20 },
@@ -868,6 +1000,12 @@ export class CaseExportService {
           ...makeForensicQuoteBlock(
             resolveCurrentQuoteText(item.statementB),
             formatQuoteSource(item.statementB, legalCase.area),
+            resolveLiteralContext(
+              item.statementB.meetingId,
+              item.statementB.segmentIds,
+              item.statementB.actualSegmentText,
+              item.statementB.originalAiSegmentText,
+            ),
           ),
           makeHumanStatusParagraph(item.id, reviews),
         );
@@ -997,6 +1135,12 @@ export class CaseExportService {
               ...makeForensicQuoteBlock(
                 resolveCurrentQuoteText(ev),
                 formatQuoteSource(ev, legalCase.area),
+                resolveLiteralContext(
+                  ev.meetingId,
+                  ev.segmentIds,
+                  ev.actualSegmentText,
+                  ev.originalAiSegmentText,
+                ),
               ),
             );
           }
@@ -1038,9 +1182,14 @@ export class CaseExportService {
             ],
           }),
           ...makeForensicQuoteBlock(
-            liveSegmentTextMap.get(`${inc.meetingId}:${inc.segmentId}`) ??
+            liveSegmentMap.get(`${inc.meetingId}:${inc.segmentId}`)?.text ??
               inc.verbatimQuote,
             formatQuoteSource(inc, legalCase.area),
+            resolveLiteralContext(
+              inc.meetingId,
+              [inc.segmentId],
+              inc.verbatimQuote,
+            ),
           ),
           makeHumanStatusParagraph(inc.id, reviews),
         );
@@ -1203,27 +1352,41 @@ export class CaseExportService {
                   alignment: AlignmentType.RIGHT,
                   children: [
                     new TextRun({
-                      text: `Oitiva — Caderno de Prova Oral · Gerado por ${generatorName} em ${generatedAtStr} · Página `,
+                      text: legalCase.isSecretJustice
+                        ? `CONFIDENCIAL · SEGREDO DE JUSTIÇA · Exportado por ${generatorName}${generatorEmail ? ` (${generatorEmail})` : ''} em ${generatedAtStr} · Página `
+                        : `Oitiva — Caderno de Prova Oral · Gerado por ${generatorName} em ${generatedAtStr} · Página `,
+                      bold: legalCase.isSecretJustice,
                       size: 16,
-                      color: COLOR_MUTED,
+                      color: legalCase.isSecretJustice
+                        ? COLOR_SECRET
+                        : COLOR_MUTED,
                       font: FONT_FAMILY,
                     }),
                     new TextRun({
                       children: [PageNumber.CURRENT],
+                      bold: legalCase.isSecretJustice,
                       size: 16,
-                      color: COLOR_MUTED,
+                      color: legalCase.isSecretJustice
+                        ? COLOR_SECRET
+                        : COLOR_MUTED,
                       font: FONT_FAMILY,
                     }),
                     new TextRun({
                       text: ' de ',
+                      bold: legalCase.isSecretJustice,
                       size: 16,
-                      color: COLOR_MUTED,
+                      color: legalCase.isSecretJustice
+                        ? COLOR_SECRET
+                        : COLOR_MUTED,
                       font: FONT_FAMILY,
                     }),
                     new TextRun({
                       children: [PageNumber.TOTAL_PAGES],
+                      bold: legalCase.isSecretJustice,
                       size: 16,
-                      color: COLOR_MUTED,
+                      color: legalCase.isSecretJustice
+                        ? COLOR_SECRET
+                        : COLOR_MUTED,
                       font: FONT_FAMILY,
                     }),
                   ],
@@ -1257,6 +1420,7 @@ export class CaseExportService {
           unverifiedCount,
           includeFullTranscript,
           isSecretJustice: legalCase.isSecretJustice,
+          ...(exportJustification ? { exportJustification } : {}),
         },
       })
       .catch(() => undefined);
