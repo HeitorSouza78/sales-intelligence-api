@@ -234,20 +234,30 @@ export class QuotaService {
       });
     }
 
+    const hasValidCredits =
+      allowPrepaidCredits && this.hasValidCreditBalance(snapshot);
+
+    // Clientes sem mensalidade que compraram Pacotes Avulsos (5h/15h) permanecem em plan=TRIAL;
+    // não devem ser bloqueados pelo teto de R$ 15 do Trial gratuito enquanto tiverem créditos pagos válidos.
+    const effectiveCostCapBrlCents =
+      hasValidCredits && snapshot.plan === 'TRIAL'
+        ? Math.max(snapshot.costCapBrlCents, 35_000)
+        : snapshot.costCapBrlCents;
+
     if (
-      snapshot.costCapBrlCents > 0 &&
-      snapshot.cycleCostBrlCents >= snapshot.costCapBrlCents
+      effectiveCostCapBrlCents > 0 &&
+      snapshot.cycleCostBrlCents >= effectiveCostCapBrlCents
     ) {
       throw new PlanLimitException({
         code: 'COST_CAP_EXCEEDED',
-        message: `O teto mensal de proteção financeira (R$ ${(snapshot.costCapBrlCents / 100).toFixed(2)}) do plano ${snapshot.planDefinition.name} foi atingido neste ciclo.`,
+        message: `O teto mensal de proteção financeira (R$ ${(effectiveCostCapBrlCents / 100).toFixed(2)}) do plano ${snapshot.planDefinition.name} foi atingido neste ciclo.`,
         currentPlan: snapshot.plan,
         requiredPlan: this.nextPlanForUpgrade(snapshot.plan),
       });
     }
 
     // Se a organização possui saldo de créditos pré-pagos válidos, pode continuar enviando audiências mesmo após o Trial ou sem assinatura mensal
-    if (allowPrepaidCredits && this.hasValidCreditBalance(snapshot)) {
+    if (hasValidCredits) {
       return;
     }
 

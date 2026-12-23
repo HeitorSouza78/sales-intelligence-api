@@ -112,10 +112,12 @@ describe('CaseAnalysisService (Fase 3 — Cruzamento Multi-Vídeo × PDFs)', () 
       },
     };
 
+    const assertCanReadCase =
+      overrides?.assertCanReadCase ??
+      vi.fn().mockResolvedValue({ legalCase: { id: 'case-1' } });
     const caseAccess = {
-      assertCanReadCase:
-        overrides?.assertCanReadCase ??
-        vi.fn().mockResolvedValue({ legalCase: { id: 'case-1' } }),
+      assertCanReadCase,
+      assertCanWriteCase: assertCanReadCase,
       recordAudit: vi.fn().mockResolvedValue(undefined),
       getCaseSecretRouting: vi.fn().mockResolvedValue({
         isSecretJustice: false,

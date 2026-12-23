@@ -110,7 +110,7 @@ export interface CaseAnalysisCompletedEvent {
     origin: process.env.CORS_ORIGIN
       ? process.env.CORS_ORIGIN.split(',')
           .map((origin) => origin.trim())
-          .filter(Boolean)
+          .filter((origin) => Boolean(origin) && origin !== '*')
       : DEFAULT_WS_ORIGINS,
     allowedHeaders: ['Content-Type', 'Authorization'],
     credentials: true,

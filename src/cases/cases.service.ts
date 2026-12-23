@@ -130,23 +130,25 @@ export class CasesService {
             ],
           };
 
+    const andClauses: Prisma.LegalCaseWhereInput[] = [aclFilter];
+    if (q) {
+      andClauses.push({
+        OR: [
+          { title: { contains: q, mode: 'insensitive' } },
+          { cnjNumber: { contains: q, mode: 'insensitive' } },
+          { clientPartyName: { contains: q, mode: 'insensitive' } },
+          { opposingPartyName: { contains: q, mode: 'insensitive' } },
+        ],
+      });
+    }
+
     const where: Prisma.LegalCaseWhereInput = {
       organizationId: actor.organizationId,
-      ...aclFilter,
+      AND: andClauses,
       ...(filters.area ? { area: filters.area } : {}),
       ...(filters.court ? { court: filters.court } : {}),
       ...(filters.isSecretJustice !== undefined
         ? { isSecretJustice: filters.isSecretJustice }
-        : {}),
-      ...(q
-        ? {
-            OR: [
-              { title: { contains: q, mode: 'insensitive' } },
-              { cnjNumber: { contains: q, mode: 'insensitive' } },
-              { clientPartyName: { contains: q, mode: 'insensitive' } },
-              { opposingPartyName: { contains: q, mode: 'insensitive' } },
-            ],
-          }
         : {}),
     };
 
@@ -373,6 +375,20 @@ export class CasesService {
       },
     });
 
+    // Se ativou Segredo de Justiça, garante que quem ativou esteja em CaseMember como OWNER para evitar auto-lockout
+    if (dto.isSecretJustice === true && !current.isSecretJustice) {
+      await this.prisma.caseMember.upsert({
+        where: { caseId_userId: { caseId, userId: actor.id } },
+        create: {
+          organizationId: actor.organizationId,
+          caseId,
+          userId: actor.id,
+          role: CaseMemberRole.OWNER,
+        },
+        update: {},
+      });
+    }
+
     await this.caseAccess.recordAudit({
       organizationId: actor.organizationId,
       caseId,
@@ -454,13 +470,30 @@ export class CasesService {
     memberUserId: string,
     req?: Request,
   ) {
-    await this.caseAccess.assertCanManageCase(actor, caseId);
+    const { legalCase } = await this.caseAccess.assertCanManageCase(
+      actor,
+      caseId,
+    );
 
     const existing = await this.prisma.caseMember.findUnique({
       where: { caseId_userId: { caseId, userId: memberUserId } },
     });
     if (!existing) {
       throw new NotFoundException('Membro não encontrado neste processo.');
+    }
+
+    if (
+      legalCase.isSecretJustice &&
+      existing.role === CaseMemberRole.OWNER
+    ) {
+      const ownersCount = await this.prisma.caseMember.count({
+        where: { caseId, role: CaseMemberRole.OWNER },
+      });
+      if (ownersCount <= 1) {
+        throw new BadRequestException(
+          'Não é possível remover o único responsável (OWNER) de um processo sob Segredo de Justiça.',
+        );
+      }
     }
 
     await this.prisma.caseMember.delete({ where: { id: existing.id } });
@@ -504,29 +537,37 @@ export class CasesService {
   private async deleteS3Prefix(prefix: string): Promise<number> {
     let deletedCount = 0;
     try {
-      const listed = await this.s3.send(
-        new ListObjectsV2Command({
-          Bucket: this.bucket,
-          Prefix: prefix,
-        }),
-      );
-      const keys = (listed.Contents ?? [])
-        .map((obj) => obj.Key)
-        .filter((k): k is string => typeof k === 'string' && k.length > 0);
-
-      for (let i = 0; i < keys.length; i += 1000) {
-        const batch = keys.slice(i, i + 1000);
-        await this.s3.send(
-          new DeleteObjectsCommand({
+      let continuationToken: string | undefined;
+      do {
+        const listed = await this.s3.send(
+          new ListObjectsV2Command({
             Bucket: this.bucket,
-            Delete: {
-              Objects: batch.map((Key) => ({ Key })),
-              Quiet: true,
-            },
+            Prefix: prefix,
+            ...(continuationToken ? { ContinuationToken: continuationToken } : {}),
           }),
         );
-        deletedCount += batch.length;
-      }
+        const keys = (listed.Contents ?? [])
+          .map((obj) => obj.Key)
+          .filter((k): k is string => typeof k === 'string' && k.length > 0);
+
+        for (let i = 0; i < keys.length; i += 1000) {
+          const batch = keys.slice(i, i + 1000);
+          await this.s3.send(
+            new DeleteObjectsCommand({
+              Bucket: this.bucket,
+              Delete: {
+                Objects: batch.map((Key) => ({ Key })),
+                Quiet: true,
+              },
+            }),
+          );
+          deletedCount += batch.length;
+        }
+
+        continuationToken = listed.IsTruncated
+          ? listed.NextContinuationToken
+          : undefined;
+      } while (continuationToken);
     } catch (error) {
       this.logger.warn(
         `[LGPD DeleteCase S3] Falha ao limpar prefixo ${prefix}: ${

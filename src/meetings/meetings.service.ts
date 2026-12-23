@@ -683,7 +683,7 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
     }
 
     if (meeting.caseId && this.caseAccess) {
-      await this.caseAccess.assertCanReadCase(actor, meeting.caseId);
+      await this.caseAccess.assertCanWriteCase(actor, meeting.caseId);
     } else if (actor.role !== UserRole.MANAGER && meeting.userId !== actor.id) {
       throw new ForbiddenException(
         'Você só tem permissão para excluir as próprias reuniões.',
@@ -752,6 +752,7 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
       select: {
         id: true,
         userId: true,
+        caseId: true,
         status: true,
         videoUrl: true,
         playbookId: true,
@@ -766,7 +767,9 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
       throw new NotFoundException(`Meeting ${id} not found`);
     }
 
-    if (actor.role !== UserRole.MANAGER && meeting.userId !== actor.id) {
+    if (meeting.caseId && this.caseAccess) {
+      await this.caseAccess.assertCanWriteCase(actor, meeting.caseId);
+    } else if (actor.role !== UserRole.MANAGER && meeting.userId !== actor.id) {
       throw new ForbiddenException(
         'Você só tem permissão para reprocessar as próprias reuniões.',
       );
@@ -1410,6 +1413,7 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
       select: {
         id: true,
         userId: true,
+        caseId: true,
         organizationId: true,
         status: true,
         mediaType: true,
@@ -1424,7 +1428,9 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
       throw new NotFoundException(`Meeting ${id} not found`);
     }
 
-    if (actor.role !== UserRole.MANAGER && meeting.userId !== actor.id) {
+    if (meeting.caseId && this.caseAccess) {
+      await this.caseAccess.assertCanWriteCase(actor, meeting.caseId);
+    } else if (actor.role !== UserRole.MANAGER && meeting.userId !== actor.id) {
       throw new ForbiddenException(
         'Você só tem permissão para confirmar uploads das próprias reuniões.',
       );
@@ -2130,7 +2136,9 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
       throw new NotFoundException(`Meeting ${id} not found`);
     }
 
-    if (actor.role !== UserRole.MANAGER && meeting.userId !== actor.id) {
+    if (meeting.caseId && this.caseAccess) {
+      await this.caseAccess.assertCanReadCase(actor, meeting.caseId);
+    } else if (actor.role !== UserRole.MANAGER && meeting.userId !== actor.id) {
       throw new ForbiddenException(
         'Você só tem permissão para gerar e-mails das próprias reuniões.',
       );
@@ -2321,14 +2329,16 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
     if (!meeting) {
       throw new NotFoundException(`Meeting ${id} not found`);
     }
-    if (actor.role !== UserRole.MANAGER && meeting.userId !== actor.id) {
+    if (meeting.caseId && this.caseAccess) {
+      await this.caseAccess.assertCanWriteCase(actor, meeting.caseId);
+    } else if (actor.role !== UserRole.MANAGER && meeting.userId !== actor.id) {
       throw new ForbiddenException(
         'Você só pode alterar o vínculo das próprias gravações.',
       );
     }
 
     if (dto.caseId && this.caseAccess) {
-      await this.caseAccess.assertCanReadCase(actor, dto.caseId);
+      await this.caseAccess.assertCanWriteCase(actor, dto.caseId);
     }
 
     const updated = await this.prisma.meeting.update({
@@ -2379,6 +2389,15 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
         isDemo: false,
         createdAt: { gte: thirtyDaysAgo },
         ...(actor.role === UserRole.SELLER ? { userId: actor.id } : {}),
+        OR: [
+          { caseId: null },
+          { legalCase: { isSecretJustice: false } },
+          {
+            legalCase: {
+              members: { some: { userId: actor.id } },
+            },
+          },
+        ],
       },
       select: {
         id: true,
@@ -2570,7 +2589,7 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
     }
 
     if (meeting.caseId && this.caseAccess) {
-      await this.caseAccess.assertCanReadCase(actor, meeting.caseId);
+      await this.caseAccess.assertCanWriteCase(actor, meeting.caseId);
     } else if (actor.role !== UserRole.MANAGER && meeting.userId !== actor.id) {
       throw new ForbiddenException(
         'Você só tem permissão para revisar as próprias audiências.',

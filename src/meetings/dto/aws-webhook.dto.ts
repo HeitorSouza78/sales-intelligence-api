@@ -522,7 +522,7 @@ export class AwsWebhookDto {
 
   @IsOptional()
   @IsArray()
-  @ArrayMaxSize(1000)
+  @ArrayMaxSize(5000)
   @ValidateNested({ each: true })
   @Type(() => TranscriptSegmentDto)
   transcriptSegments?: TranscriptSegmentDto[];

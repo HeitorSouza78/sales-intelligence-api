@@ -169,7 +169,7 @@ export class CaseDocumentsService {
     caseId: string,
     dto: RequestDocumentUploadDto,
   ) {
-    await this.caseAccess.assertCanReadCase(actor, caseId);
+    await this.caseAccess.assertCanWriteCase(actor, caseId);
 
     const mime = (dto.mimeType ?? 'application/pdf').trim().toLowerCase();
     if (mime !== 'application/pdf') {
@@ -233,7 +233,7 @@ export class CaseDocumentsService {
     docId: string,
     req?: Request,
   ) {
-    await this.caseAccess.assertCanReadCase(actor, caseId);
+    await this.caseAccess.assertCanWriteCase(actor, caseId);
 
     const doc = await this.prisma.caseDocument.findFirst({
       where: {
@@ -579,7 +579,7 @@ export class CaseDocumentsService {
     docId: string,
     req?: Request,
   ) {
-    await this.caseAccess.assertCanReadCase(actor, caseId);
+    await this.caseAccess.assertCanWriteCase(actor, caseId);
 
     const doc = await this.prisma.caseDocument.findFirst({
       where: {

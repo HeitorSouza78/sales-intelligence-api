@@ -87,6 +87,26 @@ export class CaseAccessService {
   }
 
   /**
+   * Valida permissão de escrita/alteração no processo:
+   * - Exige acesso de leitura (assertCanReadCase).
+   * - Bloqueia explicitamente membros com papel CaseMemberRole.VIEWER (somente leitura).
+   */
+  async assertCanWriteCase(actor: AuthenticatedUser, caseId: string) {
+    const { legalCase, membership } = await this.assertCanReadCase(
+      actor,
+      caseId,
+    );
+
+    if (membership?.role === CaseMemberRole.VIEWER) {
+      throw new ForbiddenException(
+        'Acesso somente leitura (VIEWER): você não tem permissão para modificar este processo.',
+      );
+    }
+
+    return { legalCase, membership };
+  }
+
+  /**
    * Valida permissão de gestão do processo:
    * - Se isSecretJustice === true: exige CaseMember OWNER ou MANAGER que também seja CaseMember do processo.
    * - Se isSecretJustice === false: exige OWNER ou MANAGER da organização.

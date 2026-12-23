@@ -264,7 +264,7 @@ export class CaseAnalysisService {
     req?: Request,
     options?: { runSynchronously?: boolean },
   ) {
-    const { legalCase } = await this.caseAccess.assertCanReadCase(
+    const { legalCase } = await this.caseAccess.assertCanWriteCase(
       actor,
       caseId,
     );
@@ -762,7 +762,7 @@ export class CaseAnalysisService {
     dto: ReviewCaseFindingDto,
     req?: Request,
   ) {
-    await this.caseAccess.assertCanReadCase(actor, caseId);
+    await this.caseAccess.assertCanWriteCase(actor, caseId);
 
     const analysis = await this.prisma.caseAnalysis.findFirst({
       where: {
@@ -982,9 +982,18 @@ export class CaseAnalysisService {
       lines.push(
         `DOCUMENTO id="${doc.id}" tipo="${doc.docType}" titulo="${doc.title}" paginas=${doc.pageCount ?? 1}`,
       );
-      if (Array.isArray(doc.structuredClaims) && doc.structuredClaims.length > 0) {
+      const claimItems: unknown[] = Array.isArray(doc.structuredClaims)
+        ? doc.structuredClaims
+        : doc.structuredClaims &&
+            typeof doc.structuredClaims === 'object' &&
+            Array.isArray(
+              (doc.structuredClaims as { items?: unknown[] }).items,
+            )
+          ? ((doc.structuredClaims as { items: unknown[] }).items ?? [])
+          : [];
+      if (claimItems.length > 0) {
         lines.push('  Alegações estruturadas da peça:');
-        for (const claim of doc.structuredClaims.slice(0, 15)) {
+        for (const claim of claimItems.slice(0, 15)) {
           if (claim && typeof claim === 'object') {
             const c = claim as Record<string, unknown>;
             const rawPage = c.pageNumber ?? c.page ?? 1;

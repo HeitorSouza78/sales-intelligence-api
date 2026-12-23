@@ -134,6 +134,8 @@ export class UsageLedgerService {
         id: true,
         plan: true,
         monthlyCostCapBrlCents: true,
+        creditMinutesBalance: true,
+        creditMinutesExpiresAt: true,
         processingPaused: true,
         currentPeriodStart: true,
         currentPeriodEnd: true,
@@ -142,8 +144,16 @@ export class UsageLedgerService {
     if (!org || org.processingPaused) return false;
 
     const planDef = getPlanDefinition(org.plan);
-    const capCents =
+    const hasValidCredits =
+      (org.creditMinutesBalance ?? 0) > 0 &&
+      (!org.creditMinutesExpiresAt ||
+        org.creditMinutesExpiresAt.getTime() > Date.now());
+    const baseCapCents =
       org.monthlyCostCapBrlCents ?? planDef.defaultMonthlyCostCapBrlCents;
+    const capCents =
+      hasValidCredits && planDef.code === 'TRIAL'
+        ? Math.max(baseCapCents, 35_000)
+        : baseCapCents;
     const hardStopCents = Math.round(capCents * 1.1);
 
     const metrics = await this.getCycleObservability(

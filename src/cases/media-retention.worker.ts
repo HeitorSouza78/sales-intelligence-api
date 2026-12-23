@@ -115,38 +115,49 @@ export class MediaRetentionWorker implements OnModuleInit, OnModuleDestroy {
    * Apaga vídeo/áudio da audiência no S3 (preservando 100% da transcrição e análise no banco),
    * marca mediaPurgedAt e registra CaseAuditLog(PURGE_MEDIA).
    */
-  async purgeMeetingMedia(params: {
-    meetingId: string;
-    organizationId: string;
-    userId: string;
-    caseId: string;
-    reason: string;
-  }): Promise<{ s3ObjectsDeleted: number }> {
+  async purgeMeetingMedia(
+    params: {
+      meetingId: string;
+      organizationId: string;
+      userId: string;
+      caseId: string;
+      reason: string;
+    },
+    tx?: Prisma.TransactionClient,
+  ): Promise<{ s3ObjectsDeleted: number }> {
     const prefix = `meetings/${params.userId}/${params.meetingId}/`;
     let s3ObjectsDeleted = 0;
 
     try {
-      const listed = await this.s3.send(
-        new ListObjectsV2Command({
-          Bucket: this.bucket,
-          Prefix: prefix,
-        }),
-      );
-      const keys = (listed.Contents ?? [])
-        .map((obj) => obj.Key)
-        .filter((k): k is string => typeof k === 'string' && k.length > 0);
-      if (keys.length > 0) {
-        await this.s3.send(
-          new DeleteObjectsCommand({
+      let continuationToken: string | undefined;
+      do {
+        const listed = await this.s3.send(
+          new ListObjectsV2Command({
             Bucket: this.bucket,
-            Delete: {
-              Objects: keys.map((Key) => ({ Key })),
-              Quiet: true,
-            },
+            Prefix: prefix,
+            ...(continuationToken ? { ContinuationToken: continuationToken } : {}),
           }),
         );
-        s3ObjectsDeleted = keys.length;
-      }
+        const keys = (listed.Contents ?? [])
+          .map((obj) => obj.Key)
+          .filter((k): k is string => typeof k === 'string' && k.length > 0);
+        for (let i = 0; i < keys.length; i += 1000) {
+          const batch = keys.slice(i, i + 1000);
+          await this.s3.send(
+            new DeleteObjectsCommand({
+              Bucket: this.bucket,
+              Delete: {
+                Objects: batch.map((Key) => ({ Key })),
+                Quiet: true,
+              },
+            }),
+          );
+          s3ObjectsDeleted += batch.length;
+        }
+        continuationToken = listed.IsTruncated
+          ? listed.NextContinuationToken
+          : undefined;
+      } while (continuationToken);
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       this.logger.error({
@@ -159,7 +170,9 @@ export class MediaRetentionWorker implements OnModuleInit, OnModuleDestroy {
       throw error;
     }
 
-    await this.prisma.meeting.update({
+    // Usa o mesmo TransactionClient quando chamado dentro de $transaction (evita self-deadlock no FOR UPDATE)
+    const db = tx ?? this.prisma;
+    await db.meeting.update({
       where: { id: params.meetingId },
       data: {
         mediaPurgedAt: new Date(),
@@ -194,25 +207,25 @@ export class MediaRetentionWorker implements OnModuleInit, OnModuleDestroy {
         const rows = await tx.$queryRaw<ClaimedRetentionRow[]>(Prisma.sql`
           SELECT
             m.id,
-            m.organization_id,
-            m.user_id,
-            m.case_id,
-            lc.media_retention_policy,
-            m.analyzed_at,
-            m.updated_at
+            m."organizationId" AS organization_id,
+            m."userId" AS user_id,
+            m."caseId" AS case_id,
+            lc."mediaRetentionPolicy" AS media_retention_policy,
+            m."analyzedAt" AS analyzed_at,
+            m."updatedAt" AS updated_at
           FROM meetings m
-          INNER JOIN legal_cases lc ON lc.id = m.case_id
+          INNER JOIN legal_cases lc ON lc.id = m."caseId"
           WHERE m.status = 'COMPLETED'
-            AND m.case_id IS NOT NULL
-            AND m.media_purged_at IS NULL
+            AND m."caseId" IS NOT NULL
+            AND m."mediaPurgedAt" IS NULL
             AND (
-              (lc.media_retention_policy = 'IMMEDIATE_AFTER_TRANSCRIPT')
-              OR (lc.media_retention_policy = 'HOURS_24' AND COALESCE(m.analyzed_at, m.updated_at) <= NOW() - INTERVAL '24 hours')
-              OR (lc.media_retention_policy = 'DAYS_7' AND COALESCE(m.analyzed_at, m.updated_at) <= NOW() - INTERVAL '7 days')
-              OR (lc.media_retention_policy = 'DAYS_30' AND COALESCE(m.analyzed_at, m.updated_at) <= NOW() - INTERVAL '30 days')
-              OR (lc.media_retention_policy = 'DAYS_90' AND COALESCE(m.analyzed_at, m.updated_at) <= NOW() - INTERVAL '90 days')
+              (lc."mediaRetentionPolicy" = 'IMMEDIATE_AFTER_TRANSCRIPT')
+              OR (lc."mediaRetentionPolicy" = 'HOURS_24' AND COALESCE(m."analyzedAt", m."updatedAt") <= NOW() - INTERVAL '24 hours')
+              OR (lc."mediaRetentionPolicy" = 'DAYS_7' AND COALESCE(m."analyzedAt", m."updatedAt") <= NOW() - INTERVAL '7 days')
+              OR (lc."mediaRetentionPolicy" = 'DAYS_30' AND COALESCE(m."analyzedAt", m."updatedAt") <= NOW() - INTERVAL '30 days')
+              OR (lc."mediaRetentionPolicy" = 'DAYS_90' AND COALESCE(m."analyzedAt", m."updatedAt") <= NOW() - INTERVAL '90 days')
             )
-          ORDER BY COALESCE(m.analyzed_at, m.updated_at) ASC
+          ORDER BY COALESCE(m."analyzedAt", m."updatedAt") ASC
           LIMIT ${RETENTION_BATCH_SIZE}
           FOR UPDATE OF m SKIP LOCKED
         `);
@@ -234,13 +247,16 @@ export class MediaRetentionWorker implements OnModuleInit, OnModuleDestroy {
           }
 
           try {
-            await this.purgeMeetingMedia({
-              meetingId: row.id,
-              organizationId: row.organization_id,
-              userId: row.user_id,
-              caseId: row.case_id,
-              reason: policy,
-            });
+            await this.purgeMeetingMedia(
+              {
+                meetingId: row.id,
+                organizationId: row.organization_id,
+                userId: row.user_id,
+                caseId: row.case_id,
+                reason: policy,
+              },
+              tx,
+            );
             purgedCount += 1;
           } catch {
             // Erro de S3 já logado com event='MEDIA_RETENTION_PURGE_FAILED'; segue o lote sem derrubar o worker.

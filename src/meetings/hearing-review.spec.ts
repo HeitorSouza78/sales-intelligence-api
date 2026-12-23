@@ -53,10 +53,12 @@ function createServiceHarness(overrides?: {
     },
   };
 
+  const assertCanReadCase =
+    overrides?.assertCanReadCase ??
+    vi.fn().mockResolvedValue({ legalCase: { id: 'case-1' } });
   const caseAccess = {
-    assertCanReadCase:
-      overrides?.assertCanReadCase ??
-      vi.fn().mockResolvedValue({ legalCase: { id: 'case-1' } }),
+    assertCanReadCase,
+    assertCanWriteCase: assertCanReadCase,
     recordAudit: vi.fn().mockResolvedValue(undefined),
   };
 

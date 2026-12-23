@@ -134,10 +134,14 @@ describe('Fase 6C — ACL Estrita (Art. 189 CPC), IDOR, Socket.IO, URLs <= 300s,
       expect.objectContaining({
         where: expect.objectContaining({
           organizationId: 'org-1',
-          OR: [
-            { isSecretJustice: false },
-            { members: { some: { userId: 'u-mgr-outsider' } } },
-          ],
+          AND: expect.arrayContaining([
+            {
+              OR: [
+                { isSecretJustice: false },
+                { members: { some: { userId: 'u-mgr-outsider' } } },
+              ],
+            },
+          ]),
         }),
       }),
     );
@@ -347,12 +351,16 @@ describe('Fase 6C — ACL Estrita (Art. 189 CPC), IDOR, Socket.IO, URLs <= 300s,
       },
     ]);
 
+    const txMeetingUpdate = vi.fn().mockResolvedValue({ id: 'm-ok-s3' });
     const prisma = {
       $transaction: vi.fn().mockImplementation(async (fn: (tx: unknown) => Promise<unknown>) =>
-        fn({ $queryRaw: queryRawMock }),
+        fn({
+          $queryRaw: queryRawMock,
+          meeting: { update: txMeetingUpdate },
+        }),
       ),
       meeting: {
-        update: vi.fn().mockResolvedValue({ id: 'm-ok-s3' }),
+        update: txMeetingUpdate,
       },
     };
     const caseAccess = {
@@ -592,5 +600,101 @@ describe('Fase 6C — ACL Estrita (Art. 189 CPC), IDOR, Socket.IO, URLs <= 300s,
     });
     expect(page.items[1].caseId).toBeNull();
     expect(page.items[1].legalCase).toBeNull();
+  });
+
+  it('Auditoria Pós-8B: GET /cases?q=... não sobrescreve ACL Art. 189, PATCH /meetings/:id/case bloqueia desvincular sigilo e VIEWER não pode escrever', async () => {
+    const prisma = {
+      legalCase: {
+        findMany: vi.fn().mockResolvedValue([]),
+        findFirst: vi.fn().mockResolvedValue({
+          id: 'case-secret',
+          organizationId: 'org-1',
+          createdByUserId: 'u-owner',
+          isSecretJustice: true,
+          mediaRetentionPolicy: MediaRetentionPolicy.DAYS_30,
+          members: [],
+        }),
+      },
+      meeting: {
+        findFirst: vi.fn().mockResolvedValue({
+          id: 'm-secret',
+          userId: 'u-owner',
+          caseId: 'case-secret',
+        }),
+      },
+    };
+
+    const access = new CaseAccessService(prisma as never);
+    const nonMemberManager = {
+      id: 'u-mgr-outsider',
+      role: UserRole.MANAGER,
+      organizationId: 'org-1',
+    };
+
+    // 1. GET /cases?q=Maria combina ACL e busca em AND (nunca sobrescreve OR do ACL)
+    const casesService = new CasesService(prisma as never, access);
+    await casesService.listCases(nonMemberManager, { q: 'Maria' });
+    expect(prisma.legalCase.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          organizationId: 'org-1',
+          AND: expect.arrayContaining([
+            {
+              OR: [
+                { isSecretJustice: false },
+                { members: { some: { userId: 'u-mgr-outsider' } } },
+              ],
+            },
+            expect.objectContaining({
+              OR: expect.arrayContaining([
+                { title: { contains: 'Maria', mode: 'insensitive' } },
+              ]),
+            }),
+          ]),
+        }),
+      }),
+    );
+
+    // 2. PATCH /meetings/:id/case { caseId: null } bloqueia MANAGER não-membro
+    const config = {
+      getOrThrow: vi.fn().mockImplementation((k: string) =>
+        k === 'S3_BUCKET_NAME' ? 'test-bucket' : 'us-east-2',
+      ),
+      get: vi.fn().mockReturnValue('300'),
+    };
+    const meetingsService = new MeetingsService(
+      prisma as never,
+      {} as never,
+      config as never,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      access,
+    );
+    await expect(
+      meetingsService.linkMeetingToCase('m-secret', nonMemberManager, {
+        caseId: null,
+      }),
+    ).rejects.toThrow(ForbiddenException);
+
+    // 3. CaseMemberRole.VIEWER recebe 403 em assertCanWriteCase
+    prisma.legalCase.findFirst.mockResolvedValueOnce({
+      id: 'case-secret',
+      organizationId: 'org-1',
+      createdByUserId: 'u-owner',
+      isSecretJustice: true,
+      mediaRetentionPolicy: MediaRetentionPolicy.DAYS_30,
+      members: [{ id: 'mem-1', role: 'VIEWER' }],
+    });
+    await expect(
+      access.assertCanWriteCase(
+        { id: 'u-viewer', role: UserRole.SELLER, organizationId: 'org-1' },
+        'case-secret',
+      ),
+    ).rejects.toThrow(ForbiddenException);
   });
 });
