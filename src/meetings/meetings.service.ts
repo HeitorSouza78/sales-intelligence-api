@@ -144,6 +144,14 @@ export interface MeetingListItem {
   meetingType: string | null;
   actionItemsCount: number;
   owner: MeetingOwnerSummary;
+  caseId: string | null;
+  legalCase: {
+    id: string;
+    title: string;
+    cnjNumber: string | null;
+    isDemo: boolean;
+    isSecretJustice: boolean;
+  } | null;
 }
 
 export interface PaginatedMeetingsResponse {
@@ -566,6 +574,17 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
       where: {
         organizationId: actor.organizationId,
         ...(scopedUserId ? { userId: scopedUserId } : {}),
+        // ACL Estrita Art. 189 CPC: gravações de processos sob Segredo de Justiça
+        // só são retornadas se actor.id for CaseMember (mesmo para MANAGER).
+        OR: [
+          { caseId: null },
+          { legalCase: { isSecretJustice: false } },
+          {
+            legalCase: {
+              members: { some: { userId: actor.id } },
+            },
+          },
+        ],
       },
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       take: safeLimit + 1,
@@ -582,6 +601,16 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
         source: true,
         mediaType: true,
         isDemo: true,
+        caseId: true,
+        legalCase: {
+          select: {
+            id: true,
+            title: true,
+            cnjNumber: true,
+            isDemo: true,
+            isSecretJustice: true,
+          },
+        },
         prospectAccountId: true,
         prospectAccount: {
           select: { id: true, name: true, domain: true },
@@ -629,6 +658,8 @@ export class MeetingsService implements OnModuleInit, OnModuleDestroy {
       meetingType: extractMeetingTypeFromNotes(row.complianceScore?.notes),
       actionItemsCount: row._count.actionItems,
       owner: row.user,
+      caseId: row.caseId ?? null,
+      legalCase: row.legalCase ?? null,
     }));
 
     return {

@@ -480,4 +480,117 @@ describe('Fase 6C — ACL Estrita (Art. 189 CPC), IDOR, Socket.IO, URLs <= 300s,
       .digest('hex');
     expect(integrityHashSha256).toBe(expectedHash);
   });
+
+  it('GET /meetings (findAllForActor): aplica ACL estrita Art. 189 CPC mesmo para MANAGER não-membro e retorna caseId + legalCase nos demais casos', async () => {
+    const prisma = {
+      meeting: {
+        updateMany: vi.fn().mockResolvedValue({ count: 0 }),
+        findMany: vi.fn().mockResolvedValue([
+          {
+            id: 'm-public-linked',
+            title: 'Audiência Una (Demo)',
+            status: 'COMPLETED',
+            source: 'AUDIO_UPLOAD',
+            mediaType: MediaType.AUDIO,
+            isDemo: true,
+            caseId: 'case-public',
+            legalCase: {
+              id: 'case-public',
+              title: 'Maria Clara × Metalúrgica (Demo)',
+              cnjNumber: '0010842-77.2026.5.15.0042',
+              isDemo: true,
+              isSecretJustice: false,
+            },
+            prospectAccountId: null,
+            prospectAccount: null,
+            botStatus: null,
+            scheduledAt: null,
+            createdAt: new Date('2026-12-22T17:00:00Z'),
+            user: { id: 'u-owner', name: 'Advogado', email: 'adv@org.com' },
+            complianceScore: null,
+            _count: { actionItems: 0 },
+          },
+          {
+            id: 'm-unlinked',
+            title: 'Gravação avulsa',
+            status: 'COMPLETED',
+            source: 'AUDIO_UPLOAD',
+            mediaType: MediaType.AUDIO,
+            isDemo: false,
+            caseId: null,
+            legalCase: null,
+            prospectAccountId: null,
+            prospectAccount: null,
+            botStatus: null,
+            scheduledAt: null,
+            createdAt: new Date('2026-12-22T16:00:00Z'),
+            user: { id: 'u-owner', name: 'Advogado', email: 'adv@org.com' },
+            complianceScore: null,
+            _count: { actionItems: 0 },
+          },
+        ]),
+      },
+    };
+
+    const config = {
+      getOrThrow: vi.fn().mockImplementation((k: string) =>
+        k === 'S3_BUCKET_NAME' ? 'test-bucket' : 'us-east-2',
+      ),
+      get: vi.fn().mockReturnValue('300'),
+    };
+    const meetingsService = new MeetingsService(
+      prisma as never,
+      {} as never,
+      config as never,
+    );
+
+    const nonMemberManager = {
+      id: 'u-mgr-outsider',
+      role: UserRole.MANAGER,
+      organizationId: 'org-1',
+    };
+
+    const page = await meetingsService.findAllForActor(nonMemberManager);
+
+    expect(prisma.meeting.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          organizationId: 'org-1',
+          OR: [
+            { caseId: null },
+            { legalCase: { isSecretJustice: false } },
+            {
+              legalCase: {
+                members: { some: { userId: 'u-mgr-outsider' } },
+              },
+            },
+          ],
+        }),
+        select: expect.objectContaining({
+          caseId: true,
+          legalCase: {
+            select: {
+              id: true,
+              title: true,
+              cnjNumber: true,
+              isDemo: true,
+              isSecretJustice: true,
+            },
+          },
+        }),
+      }),
+    );
+
+    expect(page.items).toHaveLength(2);
+    expect(page.items[0].caseId).toBe('case-public');
+    expect(page.items[0].legalCase).toEqual({
+      id: 'case-public',
+      title: 'Maria Clara × Metalúrgica (Demo)',
+      cnjNumber: '0010842-77.2026.5.15.0042',
+      isDemo: true,
+      isSecretJustice: false,
+    });
+    expect(page.items[1].caseId).toBeNull();
+    expect(page.items[1].legalCase).toBeNull();
+  });
 });

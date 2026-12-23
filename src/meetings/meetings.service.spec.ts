@@ -263,7 +263,10 @@ describe('MeetingsService & MeetingsGateway (Multi-Tenant Organization + RBAC)',
     expect(page.items[0].complianceScore).toBe(90);
     expect(findManyMock).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: { organizationId: ORG_A, userId: COLLEAGUE_SELLER_ID },
+        where: expect.objectContaining({
+          organizationId: ORG_A,
+          userId: COLLEAGUE_SELLER_ID,
+        }),
         take: 11,
       }),
     );
@@ -277,7 +280,10 @@ describe('MeetingsService & MeetingsGateway (Multi-Tenant Organization + RBAC)',
     await service.findAllForActor(SELLER_A, { limit: 20 });
     expect(findManyMock).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: { organizationId: ORG_A, userId: COLLEAGUE_SELLER_ID },
+        where: expect.objectContaining({
+          organizationId: ORG_A,
+          userId: COLLEAGUE_SELLER_ID,
+        }),
       }),
     );
 
