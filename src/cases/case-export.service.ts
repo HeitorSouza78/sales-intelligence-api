@@ -589,6 +589,10 @@ export class CaseExportService {
               : 'Público / Acesso Interno do Escritório',
           ),
           makeKeyValueRow(
+            'Natureza da Análise',
+            'Análise automatizada de apoio — não é exaustiva e não substitui a audição integral pelo advogado.',
+          ),
+          makeKeyValueRow(
             'Política de Retenção de Mídia',
             RETENTION_PT[legalCase.mediaRetentionPolicy],
           ),
@@ -815,11 +819,24 @@ export class CaseExportService {
       );
 
       for (const item of docItems) {
-        const headingLabel = item.isPotentialConfession
-          ? `POSSÍVEL CONFISSÃO REAL · Severidade ${item.severity}`
-          : item.contradictionType === 'ADMISSAO_FAVORAVEL'
-            ? `ADMISSÃO FAVORÁVEL · Severidade ${item.severity}`
-            : `CONTRADIÇÃO COM PEÇA · Severidade ${item.severity}`;
+        const categoryLabels: Record<string, string> = {
+          ADMISSAO_RELEVANTE: 'ADMISSÃO RELEVANTE — CONFERIR NO ÁUDIO',
+          POSSIVEL_CONTRADICAO: 'POSSÍVEL CONTRADIÇÃO — CONFERIR CONTEXTO',
+          DIVERGENCIA_TEMPORAL: 'DIVERGÊNCIA TEMPORAL — CONFERIR NO ÁUDIO',
+          DIVERGENCIA_NUMERICA: 'DIVERGÊNCIA NUMÉRICA — CONFERIR NO ÁUDIO',
+          INFORMACAO_COMPLEMENTAR: 'INFORMAÇÃO COMPLEMENTAR — REVISAR',
+          CONTEXTO_INSUFICIENTE: 'CONTEXTO INSUFICIENTE — OUVIR ENTORNO',
+        };
+        const categoryLabel = item.findingCategory
+          ? categoryLabels[item.findingCategory]
+          : undefined;
+        const headingLabel = categoryLabel
+          ? `${categoryLabel} · Severidade ${item.severity}`
+          : item.isPotentialConfession
+            ? `ADMISSÃO RELEVANTE (POSSÍVEL CONFISSÃO) · Severidade ${item.severity}`
+            : item.contradictionType === 'ADMISSAO_FAVORAVEL'
+              ? `ADMISSÃO FAVORÁVEL · Severidade ${item.severity}`
+              : `POSSÍVEL CONTRADIÇÃO COM PEÇA · Severidade ${item.severity}`;
 
         children.push(
           new Paragraph({

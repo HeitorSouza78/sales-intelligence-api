@@ -396,12 +396,361 @@ describe('case-analysis.verifier (Guardrails Forenses Anti-Alucinação)', () =>
 
       expect(res.documentContradictions).toHaveLength(0);
       expect(res.stats.discardedUnanchoredCount).toBe(3);
-      expect(res.stats.discardReasons).toEqual({
-        negationMismatch: 1,
-        numericMismatch: 1,
-        unanchored: 1,
-        missingSegment: 0,
+      expect(res.stats.discardReasons).toEqual(
+        expect.objectContaining({
+          negationMismatch: 1,
+          numericMismatch: 1,
+          unanchored: 1,
+          missingSegment: 0,
+        }),
+      );
+    });
+  });
+
+  describe('Verificador Forense V3 — PDF, Extenso, Quantificadores, Falante e Contexto ±1 (Fase 9)', () => {
+    const v3Meeting = {
+      id: 'm-v3',
+      title: 'Audiência de Instrução V3',
+      hearingLabel: 'Audiência Una V3',
+      speakerLabels: {
+        'Speaker 0': {
+          name: 'Dr. Juiz Titular',
+          role: 'JUIZ',
+          evidentiaryWeight: 'NEUTRAL',
+        },
+        'Speaker 1': {
+          name: 'Carlos Preposto',
+          role: 'PREPOSTO_REU',
+          evidentiaryWeight: 'CONFESSION_CAPABLE',
+        },
+        'Speaker 2': {
+          name: 'Marcos Informante',
+          role: 'INFORMANTE',
+          evidentiaryWeight: 'REDUCED',
+        },
+        'Speaker 3': {
+          name: 'Ana Testemunha',
+          role: 'TESTEMUNHA_AUTOR',
+          evidentiaryWeight: 'STANDARD_WITNESS',
+        },
+      },
+      transcriptSegments: [
+        {
+          id: 'S001',
+          startSeconds: 5,
+          endSeconds: 14,
+          speaker: 'Speaker 0',
+          text: 'Doutor, pergunte ao preposto sobre o intervalo de almoço e tampouco deixe de perguntar sobre o ponto.',
+        },
+        {
+          id: 'S002',
+          startSeconds: 15,
+          endSeconds: 28,
+          speaker: 'Speaker 1',
+          text: 'O reclamante tirava vinte minutos de almoço e meia hora no fechamento do mês sem registro de ponto.',
+        },
+        {
+          id: 'S003',
+          startSeconds: 30,
+          endSeconds: 42,
+          speaker: 'Speaker 2',
+          text: 'Às vezes ficava até mais tarde, mas raramente passava de menos de dez minutos do horário.',
+        },
+        {
+          id: 'S004',
+          startSeconds: 44,
+          endSeconds: 56,
+          speaker: 'Speaker 3',
+          text: 'Alguns funcionários faziam horas extras no sábado, mas ele tampouco recebia adicional noturno.',
+        },
+      ],
+    };
+
+    const v3Pdf = {
+      id: 'doc-v3',
+      docType: CaseDocumentType.CONTESTACAO,
+      title: 'Contestação V3',
+      pageCount: 2,
+      extractedText: [
+        '[[PAGE:1]] A reclamada sustenta que o autor não fazia horas extras e cumpria jornada até 18h00 com meia hora de pausa adicional eventualmente concedida.',
+        '[[PAGE:2]] Segundo o controle interno, a empresa pagava corretamente todos os adicionais e o ponto era registrado integralmente.',
+      ].join('\n'),
+    };
+
+    it('1. Rejeita omissão de "tampouco" no áudio (NEGATION_MISMATCH)', () => {
+      const out = verifyVideoQuoteDetailed(
+        v3Meeting,
+        ['S004'],
+        'ele recebia adicional noturno',
+      );
+      expect(out.quote).toBeNull();
+      expect(out.reason).toBe('NEGATION_MISMATCH');
+    });
+
+    it('2. Rejeita injeção de "tampouco" no áudio (NEGATION_MISMATCH)', () => {
+      const out = verifyVideoQuoteDetailed(
+        v3Meeting,
+        ['S002'],
+        'O reclamante tampouco tirava vinte minutos de almoço',
+      );
+      expect(out.quote).toBeNull();
+      expect(out.reason).toBe('NEGATION_MISMATCH');
+    });
+
+    it('3. Aprova equivalência por extenso "vinte minutos" <-> "20 minutos"', () => {
+      const out = verifyVideoQuoteDetailed(
+        v3Meeting,
+        ['S002'],
+        'O reclamante tirava 20 minutos de almoço',
+      );
+      expect(out.quote).not.toBeNull();
+      expect(out.quote?.startSeconds).toBe(15);
+    });
+
+    it('4. Aprova equivalência temporal "meia hora" <-> "30 minutos"', () => {
+      const out = verifyVideoQuoteDetailed(
+        v3Meeting,
+        ['S002'],
+        '30 minutos no fechamento do mês sem registro de ponto',
+      );
+      expect(out.quote).not.toBeNull();
+    });
+
+    it('5. Rejeita divergência numérica por extenso "vinte minutos" vs. "trinta minutos" (NUMERIC_MISMATCH)', () => {
+      const out = verifyVideoQuoteDetailed(
+        v3Meeting,
+        ['S002'],
+        'O reclamante tirava trinta minutos de almoço',
+      );
+      expect(out.quote).toBeNull();
+      expect(out.reason).toBe('NUMERIC_MISMATCH');
+    });
+
+    it('6. Rejeita divergência temporal "meia hora" vs. "uma hora" (NUMERIC_MISMATCH)', () => {
+      const out = verifyVideoQuoteDetailed(
+        v3Meeting,
+        ['S002'],
+        'uma hora no fechamento do mês sem registro de ponto',
+      );
+      expect(out.quote).toBeNull();
+      expect(out.reason).toBe('NUMERIC_MISMATCH');
+    });
+
+    it('7. Rejeita inversão de quantificador "às vezes" -> "sempre" (QUANTIFIER_MISMATCH)', () => {
+      const out = verifyVideoQuoteDetailed(
+        v3Meeting,
+        ['S003'],
+        'Sempre ficava até mais tarde',
+      );
+      expect(out.quote).toBeNull();
+      expect(out.reason).toBe('QUANTIFIER_MISMATCH');
+    });
+
+    it('8. Rejeita inversão de quantificador "menos de" -> "mais de" (QUANTIFIER_MISMATCH)', () => {
+      const out = verifyVideoQuoteDetailed(
+        v3Meeting,
+        ['S003'],
+        'passava de mais de dez minutos do horário',
+      );
+      expect(out.quote).toBeNull();
+      expect(out.reason).toBe('QUANTIFIER_MISMATCH');
+    });
+
+    it('9. Rejeita inversão de quantificador "raramente" -> "todos os dias" (QUANTIFIER_MISMATCH)', () => {
+      const out = verifyVideoQuoteDetailed(
+        v3Meeting,
+        ['S003'],
+        'todos os dias passava de menos de dez minutos',
+      );
+      expect(out.quote).toBeNull();
+      expect(out.reason).toBe('QUANTIFIER_MISMATCH');
+    });
+
+    it('10. Rejeita inversão de quantificador "alguns" -> "todos" (QUANTIFIER_MISMATCH)', () => {
+      const out = verifyVideoQuoteDetailed(
+        v3Meeting,
+        ['S004'],
+        'Todos funcionários faziam horas extras no sábado',
+      );
+      expect(out.quote).toBeNull();
+      expect(out.reason).toBe('QUANTIFIER_MISMATCH');
+    });
+
+    it('11. PDF: rejeita omissão de negação ("não fazia horas extras" -> "fazia horas extras") com PDF_NEGATION_MISMATCH', () => {
+      const res = verifyDocumentQuote(
+        v3Pdf,
+        1,
+        'o autor fazia horas extras e cumpria jornada até 18h00',
+      );
+      expect(res.documentAnchored).toBe(false);
+      expect(res.reason).toBe('PDF_NEGATION_MISMATCH');
+    });
+
+    it('12. PDF: rejeita número divergente ("18h00" -> "20h00") com PDF_NUMERIC_MISMATCH', () => {
+      const res = verifyDocumentQuote(
+        v3Pdf,
+        1,
+        'cumpria jornada até 20h00 com meia hora de pausa',
+      );
+      expect(res.documentAnchored).toBe(false);
+      expect(res.reason).toBe('PDF_NUMERIC_MISMATCH');
+    });
+
+    it('13. PDF: rejeita colagem não contígua de palavras espalhadas com PDF_UNANCHORED', () => {
+      const res = verifyDocumentQuote(
+        v3Pdf,
+        1,
+        'reclamada autor adicional concedida horas pausa jornada',
+      );
+      expect(res.documentAnchored).toBe(false);
+      expect(res.reason).toBe('PDF_UNANCHORED');
+    });
+
+    it('14. PDF: rejeita inversão de quantificador ("eventualmente" -> "sempre") com PDF_QUANTIFIER_MISMATCH', () => {
+      const res = verifyDocumentQuote(
+        v3Pdf,
+        1,
+        'pausa adicional sempre concedida',
+      );
+      expect(res.documentAnchored).toBe(false);
+      expect(res.reason).toBe('PDF_QUANTIFIER_MISMATCH');
+    });
+
+    it('15. PDF: aprova equivalência fiel "meia hora" <-> "30 minutos" retornando actualDocumentText', () => {
+      const res = verifyDocumentQuote(
+        v3Pdf,
+        1,
+        'cumpria jornada até 18h com 30 minutos de pausa adicional eventualmente concedida',
+      );
+      expect(res.documentAnchored).toBe(true);
+      expect(res.actualDocumentText).toContain('18h00');
+    });
+
+    it('16. Coerência de Falante: rejeita explicação atribuindo a "Preposto" ou "Juiz" quando papel real é incompatível e aprova quando compatível', () => {
+      const res = verifyAndNormalizeCrossAnalysis({
+        rawModelOutput: {
+          documentContradictions: [
+            {
+              // Falante real é INFORMANTE, mas explicação diz "o Preposto admitiu" -> SPEAKER_ROLE_MISMATCH
+              meetingId: 'M1',
+              segmentIds: ['S003'],
+              verbatimQuote: 'Às vezes ficava até mais tarde',
+              documentId: 'doc-v3',
+              documentPage: 1,
+              documentExcerpt: 'o autor não fazia horas extras',
+              explanation: 'O preposto admitiu que havia permanência após o horário.',
+            },
+            {
+              // Falante real é TESTEMUNHA_AUTOR, mas explicação diz "o Juiz determinou" -> SPEAKER_ROLE_MISMATCH
+              meetingId: 'M1',
+              segmentIds: ['S004'],
+              verbatimQuote: 'Alguns funcionários faziam horas extras no sábado',
+              documentId: 'doc-v3',
+              documentPage: 1,
+              documentExcerpt: 'o autor não fazia horas extras',
+              explanation: 'O juiz determinou que havia labor aos sábados.',
+            },
+            {
+              // Falante real é PREPOSTO_REU e explicação menciona preposto -> APROVADO como ADMISSAO_RELEVANTE
+              meetingId: 'M1',
+              segmentIds: ['S002'],
+              verbatimQuote:
+                'O reclamante tirava 20 minutos de almoço e 30 minutos no fechamento do mês sem registro de ponto.',
+              documentId: 'doc-v3',
+              documentPage: 1,
+              documentExcerpt: 'o autor não fazia horas extras e cumpria jornada até 18h00',
+              findingCategory: 'ADMISSAO_RELEVANTE',
+              divergenceReason: 'Fala menciona intervalo de 20 min sem ponto vs. contestação.',
+              explanation: 'O preposto admitiu intervalo reduzido sem registro no ponto.',
+            },
+          ],
+          witnessContradictions: [],
+          thesisMatrix: [],
+        },
+        meetings: [v3Meeting],
+        documents: [v3Pdf],
+        selectedTheses: [LEGAL_THESES_CATALOG[0]],
+        meetingAliasToId: new Map([['M1', 'm-v3']]),
       });
+
+      expect(res.documentContradictions).toHaveLength(1);
+      expect(res.documentContradictions[0].findingCategory).toBe(
+        'ADMISSAO_RELEVANTE',
+      );
+      expect(res.documentContradictions[0].isPotentialConfession).toBe(true);
+      expect(res.stats.discardReasons?.speakerRoleMismatch).toBe(2);
+    });
+
+    it('17. Contexto ±1: retorna prevSegmentText e nextSegmentText reais no meio, null no primeiro e null no último segmento', () => {
+      const mid = verifyVideoQuoteDetailed(
+        v3Meeting,
+        ['S002'],
+        'O reclamante tirava vinte minutos de almoço',
+      );
+      expect(mid.quote?.prevSegmentText).toContain('pergunte ao preposto');
+      expect(mid.quote?.nextSegmentText).toContain('Às vezes ficava até mais tarde');
+      expect(mid.quote?.prevSegment?.segmentId).toBe('S001');
+      expect(mid.quote?.nextSegment?.segmentId).toBe('S003');
+
+      const first = verifyVideoQuoteDetailed(
+        v3Meeting,
+        ['S001'],
+        'pergunte ao preposto sobre o intervalo de almoço',
+      );
+      expect(first.quote?.prevSegmentText).toBeNull();
+      expect(first.quote?.nextSegmentText).toContain('vinte minutos de almoço');
+
+      const last = verifyVideoQuoteDetailed(
+        v3Meeting,
+        ['S004'],
+        'Alguns funcionários faziam horas extras no sábado',
+      );
+      expect(last.quote?.prevSegmentText).toContain('Às vezes ficava até mais tarde');
+      expect(last.quote?.nextSegmentText).toBeNull();
+    });
+
+    it('18. Classificação Granular: preserva enum válido e aplica fallback determinístico quando ausente/inválido', () => {
+      const res = verifyAndNormalizeCrossAnalysis({
+        rawModelOutput: {
+          documentContradictions: [
+            {
+              meetingId: 'M1',
+              segmentIds: ['S003'],
+              verbatimQuote: 'Às vezes ficava até mais tarde',
+              documentId: 'doc-v3',
+              documentPage: 1,
+              documentExcerpt: 'cumpria jornada até 18h00',
+              findingCategory: 'VALOR_FORA_DO_ENUM',
+              explanation: 'Divergência de horário entre depoimento e contestação.',
+            },
+            {
+              meetingId: 'M1',
+              segmentIds: ['S004'],
+              verbatimQuote: 'Alguns funcionários faziam horas extras no sábado',
+              documentId: 'doc-v3',
+              documentPage: 1,
+              documentExcerpt: 'o autor não fazia horas extras',
+              findingCategory: 'CONTEXTO_INSUFICIENTE',
+              explanation: 'Trecho isolado sobre outros empregados aos sábados.',
+            },
+          ],
+          witnessContradictions: [],
+          thesisMatrix: [],
+        },
+        meetings: [v3Meeting],
+        documents: [v3Pdf],
+        selectedTheses: [LEGAL_THESES_CATALOG[0]],
+        meetingAliasToId: new Map([['M1', 'm-v3']]),
+      });
+
+      expect(res.documentContradictions).toHaveLength(2);
+      expect(res.documentContradictions[0].findingCategory).toBe(
+        'DIVERGENCIA_TEMPORAL',
+      );
+      expect(res.documentContradictions[1].findingCategory).toBe(
+        'CONTEXTO_INSUFICIENTE',
+      );
+      expect(res.documentContradictions[0].divergenceReason).toBeTruthy();
     });
   });
 });

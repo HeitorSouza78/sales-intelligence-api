@@ -1,4 +1,12 @@
 import { CaseDocumentType } from '@prisma/client';
+import {
+  extractNormalizedNumericTokens,
+  hasQuantifierInversion,
+  hasSpeakerRoleMismatch,
+  NEGATION_MARKERS,
+  normalizeForContiguousMatching,
+  normalizeLegalText,
+} from './forensic-text-normalizer.js';
 import type { LegalThesisTemplate } from './legal-theses.constants.js';
 import {
   type EvidentiaryWeight,
@@ -11,19 +19,57 @@ import {
   normalizeTranscriptSegments,
 } from './speaker-samples.util.js';
 
+export {
+  extractNormalizedNumericTokens,
+  hasQuantifierInversion,
+  hasSpeakerRoleMismatch,
+  NEGATION_MARKERS,
+  normalizeForContiguousMatching,
+  normalizeLegalText,
+};
+
 export const INFORMANT_EVIDENTIARY_WARNING =
   'Envolve depoimento de Informante (peso probatório reduzido) — recomenda-se reforço documental.';
+
+export type FindingCategory =
+  | 'POSSIVEL_CONTRADICAO'
+  | 'DIVERGENCIA_TEMPORAL'
+  | 'DIVERGENCIA_NUMERICA'
+  | 'ADMISSAO_RELEVANTE'
+  | 'INFORMACAO_COMPLEMENTAR'
+  | 'CONTEXTO_INSUFICIENTE';
+
+export const FINDING_CATEGORIES = new Set<FindingCategory>([
+  'POSSIVEL_CONTRADICAO',
+  'DIVERGENCIA_TEMPORAL',
+  'DIVERGENCIA_NUMERICA',
+  'ADMISSAO_RELEVANTE',
+  'INFORMACAO_COMPLEMENTAR',
+  'CONTEXTO_INSUFICIENTE',
+]);
 
 export type QuoteRejectReason =
   | 'MISSING_SEGMENT'
   | 'UNANCHORED'
   | 'NEGATION_MISMATCH'
-  | 'NUMERIC_MISMATCH';
+  | 'NUMERIC_MISMATCH'
+  | 'QUANTIFIER_MISMATCH'
+  | 'SPEAKER_ROLE_MISMATCH'
+  | 'PDF_UNANCHORED'
+  | 'PDF_NEGATION_MISMATCH'
+  | 'PDF_NUMERIC_MISMATCH'
+  | 'PDF_QUANTIFIER_MISMATCH';
 
 export interface DiscardReasonsStats {
   unanchored: number;
   negationMismatch: number;
   numericMismatch: number;
+  quantifierMismatch: number;
+  speakerRoleMismatch: number;
+  pdfUnanchored: number;
+  pdfNegationMismatch: number;
+  pdfNumericMismatch: number;
+  pdfQuantifierMismatch: number;
   missingSegment: number;
 }
 
@@ -43,6 +89,13 @@ export interface VerifierDocumentInput {
   pageCount?: number | null;
 }
 
+export interface ForensicContextSegment {
+  segmentId: string;
+  speakerLabel: string;
+  timestampSeconds: number;
+  text: string;
+}
+
 export interface VerifiedVideoQuote {
   anchored: boolean;
   meetingId: string;
@@ -53,6 +106,10 @@ export interface VerifiedVideoQuote {
   verbatimQuote: string;
   actualSegmentText?: string;
   originalAiSegmentText?: string;
+  prevSegment?: ForensicContextSegment | null;
+  nextSegment?: ForensicContextSegment | null;
+  prevSegmentText?: string | null;
+  nextSegmentText?: string | null;
   speakerKey: string;
   speakerName?: string;
   speakerRole?: SpeakerLegalRole;
@@ -64,21 +121,32 @@ export interface VerifyVideoQuoteOutcome {
   reason?: QuoteRejectReason;
 }
 
+export interface VerifyDocumentQuoteOutcome {
+  documentAnchored: boolean;
+  reason?: QuoteRejectReason;
+  actualDocumentText?: string;
+}
+
 export interface VerifiedDocumentContradiction {
   id: string;
   contradictionType:
     | 'POSSIVEL_CONFISSAO'
     | 'CONTRADICAO_PECA'
     | 'ADMISSAO_FAVORAVEL';
+  findingCategory: FindingCategory;
+  divergenceReason: string;
   isPotentialConfession: boolean;
   severity: 'ALTA' | 'MEDIA' | 'BAIXA';
   explanation: string;
   videoQuote: VerifiedVideoQuote;
+  prevSegmentText?: string | null;
+  nextSegmentText?: string | null;
   documentId: string;
   documentTitle: string;
   docType: string;
   documentPage: number;
   documentExcerpt: string;
+  actualDocumentText?: string;
   documentAnchored: boolean;
   evidentiaryWarning?: string;
 }
@@ -86,6 +154,8 @@ export interface VerifiedDocumentContradiction {
 export interface VerifiedWitnessContradiction {
   id: string;
   topic: string;
+  findingCategory: FindingCategory;
+  divergenceReason: string;
   severity: 'ALTA' | 'MEDIA' | 'BAIXA';
   explanation: string;
   statementA: VerifiedVideoQuote;
@@ -156,98 +226,10 @@ export interface VerifiedCaseAnalysisResult {
   };
 }
 
-const NEGATION_MARKERS = new Set([
-  'nao',
-  'nunca',
-  'jamais',
-  'nem',
-  'sem',
-  'nenhum',
-  'nenhuma',
-  'nada',
-  'ninguem',
-]);
-
-export function normalizeLegalText(input: string): string {
-  return input
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .toLowerCase()
-    .replace(/\b(\d{1,2})\s*[:h]\s*(\d{2})\b/g, '$1h$2')
-    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
-function tokenizeWords(input: string): string[] {
-  const norm = normalizeLegalText(input);
+function tokenizeCanonWords(input: string): string[] {
+  const norm = normalizeForContiguousMatching(input);
   if (!norm) return [];
   return norm.split(' ').filter((tok) => tok.length >= 1);
-}
-
-function tokenizeForDocOverlap(input: string): string[] {
-  const norm = normalizeLegalText(input);
-  if (!norm) return [];
-  return norm.split(' ').filter((tok) => tok.length >= 2);
-}
-
-function docTokenOverlapRatio(quote: string, windowText: string): number {
-  const quoteTokens = tokenizeForDocOverlap(quote);
-  if (quoteTokens.length === 0) return 0;
-  const normQuote = normalizeLegalText(quote);
-  const normWindow = normalizeLegalText(windowText);
-  if (normQuote.length >= 12 && normWindow.includes(normQuote)) {
-    return 1;
-  }
-  const windowSet = new Set(tokenizeForDocOverlap(windowText));
-  let matched = 0;
-  for (const tok of quoteTokens) {
-    if (windowSet.has(tok)) matched += 1;
-  }
-  return matched / quoteTokens.length;
-}
-
-/**
- * Extrai números, horários e valores monetários/percentuais de forma normalizada.
- * Ex.: "19h30" e "19:30" -> "19:30", "1.500" -> "1500", "100%" -> "100%".
- */
-export function extractNormalizedNumericTokens(raw: string): string[] {
-  const noAccents = raw
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .toLowerCase();
-
-  const matches =
-    noAccents.match(
-      /\b\d{1,2}\s*(?:h|:)\s*\d{2}\b|\b\d{1,2}h\b|\b\d+(?:[.,]\d+)*%?/g,
-    ) ?? [];
-
-  const normalized: string[] = [];
-  for (const m of matches) {
-    const compact = m.replace(/\s+/g, '');
-    // Horário 19h30 ou 19:30 -> "19:30"
-    const hm = compact.match(/^(\d{1,2})(?:h|:)(\d{2})$/);
-    if (hm) {
-      normalized.push(`${Number(hm[1])}:${hm[2]}`);
-      continue;
-    }
-    // Horário fechado 18h -> "18h"
-    const hOnly = compact.match(/^(\d{1,2})h$/);
-    if (hOnly) {
-      normalized.push(`${Number(hOnly[1])}h`);
-      continue;
-    }
-    // Percentual
-    if (compact.endsWith('%')) {
-      const numPart = compact.slice(0, -1).replace(/\.(?=\d{3}\b)/g, '');
-      normalized.push(`${numPart}%`);
-      continue;
-    }
-    // Número comum (remove separador de milhar ponto)
-    const cleanNum = compact.replace(/\.(?=\d{3}\b)/g, '').replace(',', '.');
-    normalized.push(cleanNum);
-  }
-  return normalized;
 }
 
 interface BestWindowMatch {
@@ -299,9 +281,10 @@ function findBestContiguousWindow(
 
   const qLen = quoteTokens.length;
   const maxSpan =
-    qLen <= 5 ? qLen + 2 : Math.min(windowTokens.length, Math.ceil(qLen * 1.45) + 2);
+    qLen <= 5
+      ? qLen + 2
+      : Math.min(windowTokens.length, Math.ceil(qLen * 1.45) + 2);
 
-  // Bigramas da citação
   const quoteBigrams: string[] = [];
   for (let i = 0; i < qLen - 1; i += 1) {
     quoteBigrams.push(`${quoteTokens[i]} ${quoteTokens[i + 1]}`);
@@ -313,12 +296,14 @@ function findBestContiguousWindow(
   let bestStart = 0;
   let bestEnd = Math.min(windowTokens.length - 1, maxSpan - 1);
 
-  const maxStart = Math.max(0, windowTokens.length - Math.min(qLen, windowTokens.length));
+  const maxStart = Math.max(
+    0,
+    windowTokens.length - Math.min(qLen, windowTokens.length),
+  );
   for (let start = 0; start <= maxStart; start += 1) {
     const end = Math.min(windowTokens.length - 1, start + maxSpan - 1);
     const slice = windowTokens.slice(start, end + 1);
 
-    // Subsequência ordenada dentro da janela compacta
     let qi = 0;
     let firstHit = -1;
     let lastHit = -1;
@@ -331,7 +316,6 @@ function findBestContiguousWindow(
     }
     const orderedRatio = qi / qLen;
 
-    // Sobreposição de bigramas contíguos dentro da janela
     let bigramRatio = 0;
     if (quoteBigrams.length > 0 && slice.length >= 2) {
       const sliceBigramSet = new Set<string>();
@@ -378,12 +362,38 @@ function countNegations(tokens: string[]): number {
   return count;
 }
 
+function formatContextSpeakerLabel(
+  seg: ForensicTranscriptSegment,
+  labels: SpeakerLabelsMap | null,
+): string {
+  const speakerKey = seg.speaker?.trim() || 'Speaker 0';
+  const label = labels?.[speakerKey];
+  if (label?.name && label?.role) {
+    return `${label.name} (${label.role})`;
+  }
+  return label?.name || speakerKey;
+}
+
+function buildContextSegment(
+  seg: ForensicTranscriptSegment | undefined,
+  labels: SpeakerLabelsMap | null,
+): ForensicContextSegment | null {
+  if (!seg) return null;
+  return {
+    segmentId: seg.id,
+    speakerLabel: formatContextSpeakerLabel(seg, labels),
+    timestampSeconds: Math.max(0, Math.floor(seg.startSeconds)),
+    text: seg.text.trim(),
+  };
+}
+
 /**
- * Verificador Forense V2 (4 travas cumulativas):
- *  1. Correspondência contígua (bigramas / subsequência compacta)
- *  2. Polaridade e negações exatas (zero inversão de prova)
- *  3. Números, valores e horários exatos
- *  4. Preservação de actualSegmentText e originalAiSegmentText
+ * Verificador Forense V3 (5 travas cumulativas no áudio):
+ *  1. Correspondência contígua (bigramas / subsequência compacta com normalização numérica pt-BR)
+ *  2. Polaridade e negações exatas (incluindo "tampouco")
+ *  3. Números, valores, horários e expressões temporais por extenso
+ *  4. Inversão de quantificadores (sempre/às vezes, mais de/menos de, todos/alguns)
+ *  5. Preservação de actualSegmentText, originalAiSegmentText e contexto ±1 (prevSegment / nextSegment)
  */
 export function verifyVideoQuoteDetailed(
   meeting: VerifierMeetingInput,
@@ -437,10 +447,20 @@ export function verifyVideoQuoteDetailed(
     .map((s) => s.text)
     .join(' ');
 
-  const normQuote = normalizeLegalText(verbatimQuote);
-  const normWindow = normalizeLegalText(windowRawText);
-  const quoteTokens = tokenizeWords(verbatimQuote);
-  const windowTokens = tokenizeWords(windowRawText);
+  const normQuote = normalizeForContiguousMatching(verbatimQuote);
+  const normWindow = normalizeForContiguousMatching(windowRawText);
+  const quoteTokens = tokenizeCanonWords(verbatimQuote);
+  const windowTokens = tokenizeCanonWords(windowRawText);
+
+  // TRAVA 4 (Quantificadores): checa antes da janela de contiguidade para reportar QUANTIFIER_MISMATCH
+  // quando o LLM altera apenas o quantificador ("às vezes" -> "sempre", "menos de" -> "mais de")
+  const matchedSegRawText = Array.from(new Set(matchedIndices))
+    .sort((a, b) => a - b)
+    .map((i) => segments[i].text)
+    .join(' ');
+  if (hasQuantifierInversion(verbatimQuote, matchedSegRawText)) {
+    return { quote: null, reason: 'QUANTIFIER_MISMATCH' };
+  }
 
   // TRAVA 1: Correspondência Contígua
   const match = findBestContiguousWindow(
@@ -450,10 +470,20 @@ export function verifyVideoQuoteDetailed(
     normWindow,
   );
   if (!match.passed) {
+    // Se falhou em contiguidade mas há divergência numérica clara, reporta NUMERIC_MISMATCH
+    const quoteNumsFallback = extractNormalizedNumericTokens(verbatimQuote);
+    if (quoteNumsFallback.length > 0) {
+      const realNumsSet = new Set(extractNormalizedNumericTokens(windowRawText));
+      for (const numTok of quoteNumsFallback) {
+        if (!realNumsSet.has(numTok)) {
+          return { quote: null, reason: 'NUMERIC_MISMATCH' };
+        }
+      }
+    }
     return { quote: null, reason: 'UNANCHORED' };
   }
 
-  // TRAVA 2: Polaridade e Negações Exatas (inclui 1 token imediatamente antes do trecho para detectar omissão de "não")
+  // TRAVA 2: Polaridade e Negações Exatas (inclui 1 token imediatamente antes para detectar omissão de "não"/"tampouco")
   const contextStart = Math.max(0, match.startTokenIdx - 1);
   const contextEnd = Math.min(windowTokens.length - 1, match.endTokenIdx);
   const realWindowWithLead = windowTokens.slice(contextStart, contextEnd + 1);
@@ -463,18 +493,26 @@ export function verifyVideoQuoteDetailed(
     return { quote: null, reason: 'NEGATION_MISMATCH' };
   }
 
-  // TRAVA 3: Números, Valores e Horários Exatos
+  // TRAVA 3: Números, Valores e Horários Exatos dentro da janela contígua casada
   const quoteNums = extractNormalizedNumericTokens(verbatimQuote);
-  if (quoteNums.length > 0) {
-    const realNumsSet = new Set(extractNormalizedNumericTokens(windowRawText));
+  const realSliceNums = extractNormalizedNumericTokens(match.matchedSliceText);
+  if (quoteNums.length > 0 || realSliceNums.length > 0) {
+    const realNumsSet = new Set(realSliceNums);
     for (const numTok of quoteNums) {
       if (!realNumsSet.has(numTok)) {
         return { quote: null, reason: 'NUMERIC_MISMATCH' };
       }
     }
+    // Impede que a citação pule um número real dentro da janela casada para casar outro número mais adiante
+    if (
+      quoteNums.length > 0 &&
+      realSliceNums.length > quoteNums.length
+    ) {
+      return { quote: null, reason: 'NUMERIC_MISMATCH' };
+    }
   }
 
-  // TRAVA 4: Preservação da Fala Literal Real (e originalText da IA se editado manualmente)
+  // TRAVA 5: Preservação da Fala Literal Real + Contexto ±1 determinístico
   const uniqueIndices = Array.from(new Set(matchedIndices)).sort((a, b) => a - b);
   const resolvedSegments = uniqueIndices.map((i) => segments[i]);
   const actualSegmentText = resolvedSegments.map((s) => s.text).join(' ').trim();
@@ -488,6 +526,8 @@ export function verifyVideoQuoteDetailed(
         .trim()
     : undefined;
 
+  const primaryIdx = uniqueIndices[0];
+  const lastIdx = uniqueIndices[uniqueIndices.length - 1];
   const primarySeg: ForensicTranscriptSegment = resolvedSegments[0];
   const lastSeg: ForensicTranscriptSegment =
     resolvedSegments[resolvedSegments.length - 1];
@@ -496,6 +536,9 @@ export function verifyVideoQuoteDetailed(
     meeting.speakerLabels,
   );
   const label = labels?.[speakerKey];
+
+  const prevSegment = buildContextSegment(segments[primaryIdx - 1], labels);
+  const nextSegment = buildContextSegment(segments[lastIdx + 1], labels);
 
   return {
     quote: {
@@ -511,6 +554,10 @@ export function verifyVideoQuoteDetailed(
       verbatimQuote,
       actualSegmentText,
       ...(originalAiSegmentText ? { originalAiSegmentText } : {}),
+      prevSegment,
+      nextSegment,
+      prevSegmentText: prevSegment?.text ?? null,
+      nextSegmentText: nextSegment?.text ?? null,
       speakerKey,
       ...(label?.name ? { speakerName: label.name } : {}),
       ...(label?.role ? { speakerRole: label.role } : {}),
@@ -535,31 +582,152 @@ export function extractPageTextFromDocument(
   if (!extractedText) return '';
   const regex = /\[\[PAGE:(\d+)\]\]\s*([\s\S]*?)(?=\[\[PAGE:\d+\]\]|$)/g;
   let match: RegExpExecArray | null;
+  let foundAnyPageMarker = false;
   while ((match = regex.exec(extractedText)) !== null) {
+    foundAnyPageMarker = true;
     if (Number(match[1]) === pageNumber) {
       return match[2].trim();
     }
   }
-  return extractedText;
+  return foundAnyPageMarker ? '' : extractedText;
 }
 
+function extractRawSentenceSlice(
+  pageText: string,
+  quoteRaw: string,
+): string {
+  const trimmed = pageText.trim();
+  if (!trimmed) return '';
+  const normPage = normalizeLegalText(trimmed);
+  const normQuote = normalizeLegalText(quoteRaw);
+  if (normQuote.length >= 10) {
+    const pos = normPage.indexOf(normQuote);
+    if (pos >= 0) {
+      const approxStart = Math.max(0, pos - 40);
+      const approxEnd = Math.min(trimmed.length, pos + quoteRaw.length + 60);
+      return trimmed.slice(approxStart, approxEnd).trim();
+    }
+  }
+  return trimmed.slice(0, 420);
+}
+
+function verifyQuoteAgainstPageWindow(
+  excerpt: string,
+  pageText: string,
+): VerifyDocumentQuoteOutcome {
+  const normQuote = normalizeForContiguousMatching(excerpt);
+  const normPage = normalizeForContiguousMatching(pageText);
+  const quoteTokens = tokenizeCanonWords(excerpt);
+  const pageTokens = tokenizeCanonWords(pageText);
+
+  if (quoteTokens.length === 0 || pageTokens.length === 0) {
+    return { documentAnchored: false, reason: 'PDF_UNANCHORED' };
+  }
+
+  // Trava 4 PDF (Quantificadores)
+  if (hasQuantifierInversion(excerpt, pageText)) {
+    return { documentAnchored: false, reason: 'PDF_QUANTIFIER_MISMATCH' };
+  }
+
+  // Trava 3 PDF (Números, Datas, Horários e Extenso)
+  const quoteNums = extractNormalizedNumericTokens(excerpt);
+  if (quoteNums.length > 0) {
+    const pageNumsSet = new Set(extractNormalizedNumericTokens(pageText));
+    for (const numTok of quoteNums) {
+      if (!pageNumsSet.has(numTok)) {
+        return { documentAnchored: false, reason: 'PDF_NUMERIC_MISMATCH' };
+      }
+    }
+  }
+
+  // Trava 1 PDF (Contiguidade na página)
+  const match = findBestContiguousWindow(
+    quoteTokens,
+    pageTokens,
+    normQuote,
+    normPage,
+  );
+  if (!match.passed) {
+    return { documentAnchored: false, reason: 'PDF_UNANCHORED' };
+  }
+
+  // Trava 2 PDF (Polaridade e Negações Exatas com lead token)
+  const contextStart = Math.max(0, match.startTokenIdx - 1);
+  const contextEnd = Math.min(pageTokens.length - 1, match.endTokenIdx);
+  const realWindowWithLead = pageTokens.slice(contextStart, contextEnd + 1);
+  const quoteNegs = countNegations(quoteTokens);
+  const realNegs = countNegations(realWindowWithLead);
+  if (quoteNegs !== realNegs) {
+    return { documentAnchored: false, reason: 'PDF_NEGATION_MISMATCH' };
+  }
+
+  return {
+    documentAnchored: true,
+    actualDocumentText: extractRawSentenceSlice(pageText, excerpt),
+  };
+}
+
+/**
+ * Verificador Forense V3 no Lado do PDF (4 travas cumulativas):
+ * Confronta a citação contra [[PAGE:N]] (e quebra de página N+1 se o trecho cruza o fim da página).
+ */
 export function verifyDocumentQuote(
   document: VerifierDocumentInput,
   pageNumber: number,
   excerpt: string,
-): { documentAnchored: boolean } {
+): VerifyDocumentQuoteOutcome {
   const cleanExcerpt = excerpt.trim();
   if (!cleanExcerpt || !document.extractedText) {
-    return { documentAnchored: false };
+    return { documentAnchored: false, reason: 'PDF_UNANCHORED' };
   }
   const safePage = Math.max(1, Math.floor(pageNumber || 1));
-  const pageText = extractPageTextFromDocument(
+  const exactPageText = extractPageTextFromDocument(
     document.extractedText,
     safePage,
   );
-  if (!pageText) return { documentAnchored: false };
-  const ratio = docTokenOverlapRatio(cleanExcerpt, pageText);
-  return { documentAnchored: ratio >= 0.6 };
+  if (!exactPageText) {
+    return { documentAnchored: false, reason: 'PDF_UNANCHORED' };
+  }
+
+  const exactRes = verifyQuoteAgainstPageWindow(cleanExcerpt, exactPageText);
+  if (exactRes.documentAnchored) {
+    return exactRes;
+  }
+
+  // Se falhou por negação, número ou quantificador na própria página, rejeita imediatamente
+  if (
+    exactRes.reason === 'PDF_NEGATION_MISMATCH' ||
+    exactRes.reason === 'PDF_NUMERIC_MISMATCH' ||
+    exactRes.reason === 'PDF_QUANTIFIER_MISMATCH'
+  ) {
+    return exactRes;
+  }
+
+  // Trata quebra de página apenas quando o trecho realmente COMEÇA no final da pág. N e continua na pág. N+1
+  const nextPageText = extractPageTextFromDocument(
+    document.extractedText,
+    safePage + 1,
+  );
+  if (nextPageText) {
+    const tailTokens = tokenizeCanonWords(exactPageText.slice(-260));
+    const quoteTokens = tokenizeCanonWords(cleanExcerpt);
+    const tailSet = new Set(tailTokens);
+    const overlapAtTail = quoteTokens
+      .slice(0, Math.min(4, quoteTokens.length))
+      .filter((tok) => tailSet.has(tok)).length;
+    if (overlapAtTail >= 2) {
+      const boundaryText = `${exactPageText.slice(-260)} ${nextPageText.slice(0, 260)}`;
+      const boundaryRes = verifyQuoteAgainstPageWindow(
+        cleanExcerpt,
+        boundaryText,
+      );
+      if (boundaryRes.documentAnchored) {
+        return boundaryRes;
+      }
+    }
+  }
+
+  return exactRes;
 }
 
 export function isPotentialRealConfession(params: {
@@ -584,6 +752,77 @@ export function isPotentialRealConfession(params: {
     return true;
   }
   return false;
+}
+
+export function normalizeFindingCategory(params: {
+  rawCategory?: unknown;
+  isPotentialConfession?: boolean;
+  contradictionType?: string;
+  explanation?: string;
+  quoteText?: string;
+  documentExcerpt?: string;
+}): FindingCategory {
+  if (typeof params.rawCategory === 'string') {
+    const upper = params.rawCategory.trim().toUpperCase() as FindingCategory;
+    if (FINDING_CATEGORIES.has(upper)) {
+      return upper;
+    }
+  }
+
+  if (
+    params.isPotentialConfession ||
+    params.contradictionType === 'ADMISSAO_FAVORAVEL'
+  ) {
+    return 'ADMISSAO_RELEVANTE';
+  }
+
+  const combined = `${params.explanation ?? ''} ${params.quoteText ?? ''} ${params.documentExcerpt ?? ''}`;
+  const norm = normalizeLegalText(combined);
+
+  // Detecta divergência temporal (horários, datas, jornadas, intervalo)
+  if (
+    /\b\d{1,2}\s*(?:h|:)\s*\d{0,2}\b|\bhorari[oa]|\bminut|\bintervalo|\bdata\b|\bmes\b|\bano\b|\bjornada\b/.test(
+      norm,
+    )
+  ) {
+    return 'DIVERGENCIA_TEMPORAL';
+  }
+
+  // Detecta divergência numérica (valores, percentuais, quantidades)
+  if (
+    /\br\$|\bvalor|\bsalario|\bcomissao|\b%|\bpercentual|\bquantidad/.test(norm) ||
+    extractNormalizedNumericTokens(combined).length >= 2
+  ) {
+    return 'DIVERGENCIA_NUMERICA';
+  }
+
+  return 'POSSIVEL_CONTRADICAO';
+}
+
+function buildDefaultDivergenceReason(params: {
+  category: FindingCategory;
+  documentTitle?: string;
+  documentPage?: number;
+  topic?: string;
+}): string {
+  switch (params.category) {
+    case 'ADMISSAO_RELEVANTE':
+      return params.documentTitle
+        ? `Declaração de parte/preposto com potencial impacto frente à peça "${params.documentTitle}" (pág. ${params.documentPage ?? 1}) — conferir no áudio.`
+        : 'Declaração de parte/preposto potencialmente relevante — conferir no áudio.';
+    case 'DIVERGENCIA_TEMPORAL':
+      return 'Divergência de horário, duração ou marco temporal entre as fontes comparadas.';
+    case 'DIVERGENCIA_NUMERICA':
+      return 'Divergência de valor, percentual ou quantidade entre as fontes comparadas.';
+    case 'INFORMACAO_COMPLEMENTAR':
+      return 'Fato adicional mencionado em audiência que complementa o conjunto documental.';
+    case 'CONTEXTO_INSUFICIENTE':
+      return 'Trecho isolado que exige audição do entorno para confirmação jurídica.';
+    default:
+      return params.topic
+        ? `Divergência fática sobre "${params.topic}" — conferir contexto no áudio.`
+        : 'Possível divergência entre a declaração oral e o conteúdo documental.';
+  }
 }
 
 const PROCEDURAL_PATTERNS: Array<{
@@ -711,18 +950,47 @@ export function verifyAndNormalizeCrossAnalysis(params: {
     unanchored: 0,
     negationMismatch: 0,
     numericMismatch: 0,
+    quantifierMismatch: 0,
+    speakerRoleMismatch: 0,
+    pdfUnanchored: 0,
+    pdfNegationMismatch: 0,
+    pdfNumericMismatch: 0,
+    pdfQuantifierMismatch: 0,
     missingSegment: 0,
   };
 
   const recordDiscard = (reason?: QuoteRejectReason) => {
-    if (reason === 'NEGATION_MISMATCH') {
-      discardReasons.negationMismatch += 1;
-    } else if (reason === 'NUMERIC_MISMATCH') {
-      discardReasons.numericMismatch += 1;
-    } else if (reason === 'MISSING_SEGMENT') {
-      discardReasons.missingSegment += 1;
-    } else {
-      discardReasons.unanchored += 1;
+    switch (reason) {
+      case 'NEGATION_MISMATCH':
+        discardReasons.negationMismatch += 1;
+        break;
+      case 'NUMERIC_MISMATCH':
+        discardReasons.numericMismatch += 1;
+        break;
+      case 'QUANTIFIER_MISMATCH':
+        discardReasons.quantifierMismatch += 1;
+        break;
+      case 'SPEAKER_ROLE_MISMATCH':
+        discardReasons.speakerRoleMismatch += 1;
+        break;
+      case 'PDF_UNANCHORED':
+        discardReasons.pdfUnanchored += 1;
+        break;
+      case 'PDF_NEGATION_MISMATCH':
+        discardReasons.pdfNegationMismatch += 1;
+        break;
+      case 'PDF_NUMERIC_MISMATCH':
+        discardReasons.pdfNumericMismatch += 1;
+        break;
+      case 'PDF_QUANTIFIER_MISMATCH':
+        discardReasons.pdfQuantifierMismatch += 1;
+        break;
+      case 'MISSING_SEGMENT':
+        discardReasons.missingSegment += 1;
+        break;
+      default:
+        discardReasons.unanchored += 1;
+        break;
     }
   };
 
@@ -761,6 +1029,17 @@ export function verifyAndNormalizeCrossAnalysis(params: {
       continue;
     }
 
+    const explanation =
+      typeof obj.explanation === 'string' && obj.explanation.trim()
+        ? obj.explanation.trim().slice(0, 900)
+        : 'Possível divergência identificada entre o depoimento oral e a peça processual.';
+
+    // Trava de Coerência de Falante (V3)
+    if (hasSpeakerRoleMismatch(explanation, videoQuote.speakerRole)) {
+      recordDiscard('SPEAKER_ROLE_MISMATCH');
+      continue;
+    }
+
     const documentPage = Math.max(
       1,
       Math.floor(Number(obj.documentPage) || 1),
@@ -769,11 +1048,14 @@ export function verifyAndNormalizeCrossAnalysis(params: {
       typeof obj.documentExcerpt === 'string'
         ? obj.documentExcerpt.trim().slice(0, 600)
         : '';
-    const { documentAnchored } = verifyDocumentQuote(
-      doc,
-      documentPage,
-      documentExcerpt,
-    );
+
+    const docOutcome = verifyDocumentQuote(doc, documentPage, documentExcerpt);
+
+    // Se a peça tem texto extraído e a citação do PDF falhou nas travas V3, descarta o achado
+    if (doc.extractedText && documentExcerpt && !docOutcome.documentAnchored) {
+      recordDiscard(docOutcome.reason ?? 'PDF_UNANCHORED');
+      continue;
+    }
 
     const isConfession = isPotentialRealConfession({
       speakerRole: videoQuote.speakerRole,
@@ -792,24 +1074,44 @@ export function verifyAndNormalizeCrossAnalysis(params: {
           ? 'ADMISSAO_FAVORAVEL'
           : 'CONTRADICAO_PECA';
 
-    const explanation =
-      typeof obj.explanation === 'string' && obj.explanation.trim()
-        ? obj.explanation.trim().slice(0, 900)
-        : 'Divergência identificada entre o depoimento oral e a peça processual.';
+    const findingCategory = normalizeFindingCategory({
+      rawCategory: obj.findingCategory,
+      isPotentialConfession: isConfession,
+      contradictionType,
+      explanation,
+      quoteText: videoQuote.verbatimQuote,
+      documentExcerpt,
+    });
+
+    const divergenceReason =
+      typeof obj.divergenceReason === 'string' && obj.divergenceReason.trim()
+        ? obj.divergenceReason.trim().slice(0, 260)
+        : buildDefaultDivergenceReason({
+            category: findingCategory,
+            documentTitle: doc.title,
+            documentPage,
+          });
 
     documentContradictions.push({
       id: `doc_${docSeq++}`,
       contradictionType,
+      findingCategory,
+      divergenceReason,
       isPotentialConfession: isConfession,
       severity: isConfession ? 'ALTA' : normalizeSeverity(obj.severity),
       explanation,
       videoQuote,
+      prevSegmentText: videoQuote.prevSegmentText ?? null,
+      nextSegmentText: videoQuote.nextSegmentText ?? null,
       documentId: doc.id,
       documentTitle: doc.title,
       docType: String(doc.docType),
       documentPage,
       documentExcerpt,
-      documentAnchored,
+      ...(docOutcome.actualDocumentText
+        ? { actualDocumentText: docOutcome.actualDocumentText }
+        : {}),
+      documentAnchored: docOutcome.documentAnchored,
       ...(videoQuote.evidentiaryWeight === 'REDUCED'
         ? { evidentiaryWarning: INFORMANT_EVIDENTIARY_WARNING }
         : {}),
@@ -855,21 +1157,37 @@ export function verifyAndNormalizeCrossAnalysis(params: {
     const quoteA = outA.quote;
     const quoteB = outB.quote;
 
+    const topic =
+      typeof obj.topic === 'string' && obj.topic.trim()
+        ? obj.topic.trim().slice(0, 180)
+        : 'Possível divergência fática entre depoimentos';
+    const explanation =
+      typeof obj.explanation === 'string' && obj.explanation.trim()
+        ? obj.explanation.trim().slice(0, 900)
+        : 'Depoentes apresentaram versões potencialmente conflitantes sobre o mesmo fato — conferir no áudio.';
+
+    const findingCategory = normalizeFindingCategory({
+      rawCategory: obj.findingCategory,
+      explanation,
+      quoteText: `${quoteA.verbatimQuote} ${quoteB.verbatimQuote}`,
+    });
+
+    const divergenceReason =
+      typeof obj.divergenceReason === 'string' && obj.divergenceReason.trim()
+        ? obj.divergenceReason.trim().slice(0, 260)
+        : buildDefaultDivergenceReason({ category: findingCategory, topic });
+
     const involvesInformant =
       quoteA.evidentiaryWeight === 'REDUCED' ||
       quoteB.evidentiaryWeight === 'REDUCED';
 
     witnessContradictions.push({
       id: `wit_${witSeq++}`,
-      topic:
-        typeof obj.topic === 'string' && obj.topic.trim()
-          ? obj.topic.trim().slice(0, 180)
-          : 'Divergência fática entre depoimentos',
+      topic,
+      findingCategory,
+      divergenceReason,
       severity: normalizeSeverity(obj.severity),
-      explanation:
-        typeof obj.explanation === 'string' && obj.explanation.trim()
-          ? obj.explanation.trim().slice(0, 900)
-          : 'Depoentes apresentaram versões conflitantes sobre o mesmo fato.',
+      explanation,
       statementA: quoteA,
       statementB: quoteB,
       ...(involvesInformant
@@ -992,6 +1310,12 @@ export function verifyAndNormalizeCrossAnalysis(params: {
     discardReasons.unanchored +
     discardReasons.negationMismatch +
     discardReasons.numericMismatch +
+    discardReasons.quantifierMismatch +
+    discardReasons.speakerRoleMismatch +
+    discardReasons.pdfUnanchored +
+    discardReasons.pdfNegationMismatch +
+    discardReasons.pdfNumericMismatch +
+    discardReasons.pdfQuantifierMismatch +
     discardReasons.missingSegment;
 
   return {
